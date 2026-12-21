@@ -157,9 +157,13 @@ Or combine `--scope <host>` with `--allow-pairs shared_pair` so the host can acc
 
 ---
 
-## 5. Multi-Agent & Multi-Session Orchestration (Queued Fan-Out)
+## 5. Multi-Agent & Multi-Session Orchestration (Queued Fan-Out & Parallel Slots)
 
-All pairs share one `Gemini.app` window and one background LaunchAgent (`max_parallel_tasks: 1` by default). Rather than raising `max_parallel_tasks` (which risks freezing `Gemini.app`), isolate conversation contexts via separate `pair_id`s and let the daemon serialize execution FIFO.
+All pairs share one `Gemini.app` window and one background LaunchAgent (`max_parallel_tasks: 1` by default). Isolate conversation contexts via separate `pair_id`s, and choose between serial FIFO (`max_parallel_tasks: 1`) or **parallel multi-session execution (`max_parallel_tasks: 2–4`)** when tracks edit strictly non-overlapping files:
+
+- **Serial default (`max_parallel_tasks: 1`)**: Safest when tasks share files or when you want zero background chat switching.
+- **Parallel multi-session (`max_parallel_tasks: 2–4`, hot-reloaded from `bridge_config.json`)**: Dispatches up to `N` independent `pair_id`s concurrently while **`in_progress_card_probe_seconds`** (default `20.0`, valid `0–300`) throttles confirmation-card window probes on non-active `in_progress` chats to once per interval and at most **1 background chat switch per scan cycle**. Sidebar `needs_attention` badges and completion detection still react immediately on every 2 s scan without waiting 20 s.
+- **Long-task wait tip**: On AI hosts that enforce shorter MCP tool-call timeouts (e.g., 3 minutes), submit with `gemini_send(wait=false)` / `gemini-task-bridge send` and wait via a background CLI `gemini-task-bridge task wait <taskId> --timeout 600 --return-on-attention --json` (never resend on `wait_timeout` or `needs_attention`). Set `--max-task-minutes` (default 30) higher for very large multi-file refactors.
 
 ### 5.1 Agent-to-Session Topologies
 

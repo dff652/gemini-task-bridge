@@ -3112,6 +3112,37 @@ class BridgePhase1Tests(unittest.TestCase):
             self.assertEqual(len(bg_switches_next), 1)
             self.assertEqual(self.bridge.get_task_status("par-t2")["status"], "needs_attention")
 
+    def test_install_agent_waits_for_bootout_and_retries_bootstrap(self) -> None:
+        plist_dir = self.root / "LaunchAgents"
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = plist_dir / "io.gemini-task-bridge.test.plist"
+        agent_states = iter([
+            {"loaded": True, "pid": 111},
+            {"loaded": True, "pid": 111},
+            {"loaded": False},
+            {"loaded": True, "pid": 222},
+        ])
+        calls: list[list[str]] = []
+        bootstrap_rcs = iter([5, 0])
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            rc = next(bootstrap_rcs) if cmd[1] == "bootstrap" else 0
+            return mock.Mock(returncode=rc, stdout=b"", stderr=b"")
+
+        with mock.patch.object(tb, "_validated_label", return_value=("io.gemini-task-bridge.test", plist_path)), \
+                mock.patch.object(tb, "_find_launchagents_for_root", return_value=[]), \
+                mock.patch.object(tb, "resolve_launchagent_python", return_value="/usr/bin/python3"), \
+                mock.patch.object(tb, "agent_info", side_effect=lambda _lbl: next(agent_states)), \
+                mock.patch.object(tb.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(tb.time, "sleep", return_value=None), \
+                mock.patch("sys.stdout", new=io.StringIO()) as out:
+            rc = tb.install_agent(self.bridge)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c[1] for c in calls], ["bootout", "bootstrap", "bootstrap"])
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["agent"]["pid"], 222)
+
 
 if __name__ == "__main__":
     unittest.main()

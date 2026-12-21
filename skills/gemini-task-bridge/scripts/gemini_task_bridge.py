@@ -4629,13 +4629,23 @@ def install_agent(bridge: Bridge) -> int:
     }
     if agent_info(label)["loaded"]:
         subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True, timeout=15)
+        deadline = time.monotonic() + 5.0
+        while agent_info(label)["loaded"] and time.monotonic() < deadline:
+            time.sleep(0.2)
     fd = os.open(str(plist_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(plistlib.dumps(data))
         stream.flush()
         os.fsync(stream.fileno())
-    p = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)], capture_output=True, timeout=15)
-    if p.returncode != 0:
+    boot_rc = 1
+    for attempt in range(3):
+        p = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)], capture_output=True, timeout=15)
+        boot_rc = p.returncode
+        if boot_rc == 0:
+            break
+        if attempt < 2:
+            time.sleep(0.5)
+    if boot_rc != 0:
         raise BridgeError("launchagent_bootstrap_failed")
     print(json.dumps({"installed": str(plist_path), "label": label, "pythonExecutable": py_exec, "agent": agent_info(label)}, ensure_ascii=False))
     return 0
