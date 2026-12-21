@@ -72,9 +72,14 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
 
 ---
 
-## 核心特性（v2.3.0）
+## 核心特性（v2.4.0）
 
-- **后台出图、改图（Nano Banana，2.3.0 新增）**：
+- **Gemini.app 用量限额采集（`quota`，2.4.0 新增）**：
+  - 当 `Gemini.app` 已打开「设置 → 用量限额」页面时，守护进程每 15 秒静默被动抓取**当前用量 %、每周限额 %、重置时间与剩余 AI 点数**并写入 `0o600` 权限的 `.usage_quota.json`，零切窗、不抢焦点。
+  - 支持通过后台控制面按需安全刷新：`gemini-task-bridge quota --refresh [--force] [--wait 25] [--json]`（内置 30 秒冷却，遇 `Gemini.app` 在前台或有在途任务时自动让路），便于 AgentPulse 等伴侣工具实时展示额度进度条。
+- **读写分工最佳实践（Coder vs. Executor Split，2.4.0 新增）**：
+  - `SKILL.md` 内置最推荐协作范式：让 `Gemini.app` 专注读代码、分析与精准改码，把构建、测试、终端命令与 `git` 操作留在本地 AI 宿主（Claude Code / Codex / Antigravity）执行，从根源减少 `needs_attention` 确认弹窗与权限摩擦。
+- **后台出图、改图（Nano Banana，2.3.0+）**：
   - `gemini_image_generate` / `gemini_image_wait`（以及 CLI 的 `image generate` / `image request`）调用 Gemini 对话模式的「生成图片」工具：最多附 6 张参考图用于改图和保持角色一致，比例可选 1:1、9:16、3:4、4:3、16:9，原图（含 C2PA 内容凭证）直接落到你指定的目录。
   - 请保留 Gemini 主窗口，切回其他应用。你使用 Gemini 时，出图、新建配对和普通任务会等待。桥接通过辅助功能操作，不占用剪贴板。macOS 的菜单和文件窗口仍可能短暂闪现。
 - **AI 自主新建 Gemini 对话（后台控制面）**：
@@ -170,6 +175,7 @@ Claude Code / Codex / Antigravity / T3 Code
 gemini-task-bridge/
 ├── .claude-plugin/                         # Claude Code 插件与市场清单
 ├── .github/workflows/ci.yml                # Python 3.12 与纯标准库 Python 3.9 CI
+├── CHANGELOG.md                            # 版本变更日志与更新记录
 ├── skills/gemini-task-bridge/
 │   ├── SKILL.md                            # Agent Skill 操作手册
 │   ├── agents/openai.yaml                  # UI 元数据与触发策略

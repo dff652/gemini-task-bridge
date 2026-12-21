@@ -72,9 +72,14 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
 
 ---
 
-## Key Features (v2.3.0)
+## Key Features (v2.4.0)
 
-- **Background Image Generation & Editing (Nano Banana, new in 2.3.0)**:
+- **Gemini.app Usage Limits Capture (`quota`, new in 2.4.0)**:
+  - Passively snapshots `Gemini.app` **Settings → Usage limits** (`Current usage %`, `Weekly limit %`, reset times, and remaining AI credits) into `0o600` `.usage_quota.json` whenever the sheet is open—zero window switching or focus stealing.
+  - Supports safe on-demand refresh via `gemini-task-bridge quota --refresh [--force] [--wait 25] [--json]` over the background control plane (30s cooldown; pauses automatically while `Gemini.app` is frontmost or tasks are in flight).
+- **Coder vs. Executor Split Best Practice (new in 2.4.0)**:
+  - `SKILL.md` codifies delegating read/analyze/code-edit tasks to `Gemini.app` while keeping builds, test runs, shell commands, and `git` operations in the local AI host (Claude Code / Codex / Antigravity)—eliminating `needs_attention` confirmation cards and sandbox friction.
+- **Background Image Generation & Editing (Nano Banana, 2.3.0+)**:
   - `gemini_image_generate` / `gemini_image_wait` (plus CLI `image generate` / `image request`) drive Gemini's chat-mode "Create image" tool: attach up to 6 reference images for edits and character consistency, choose 1:1, 9:16, 3:4, 4:3 or 16:9, and get the original files (with C2PA Content Credentials) in the folder you name.
   - Leave the Gemini main window open behind another app. Image jobs, new pairs and task dispatch wait while Gemini is frontmost. The bridge uses Accessibility and leaves the clipboard alone. macOS menus and file panels can still flash briefly over other windows.
 - **AI Self-Service Conversation Creation (Background Control Plane)**:
@@ -170,6 +175,7 @@ Claude Code / Codex / Antigravity / T3 Code
 gemini-task-bridge/
 ├── .claude-plugin/                         # Claude Code plugin & marketplace manifests
 ├── .github/workflows/ci.yml                # Python 3.12 & pure-stdlib Python 3.9 CI
+├── CHANGELOG.md                            # Release history & version notes
 ├── skills/gemini-task-bridge/
 │   ├── SKILL.md                            # Agent Skill operating manual
 │   ├── agents/openai.yaml                  # UI metadata & invocation policy

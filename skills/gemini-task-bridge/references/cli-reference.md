@@ -67,6 +67,17 @@ gemini-task-bridge status [--json] # Includes counts["sent"], counts["sent/paylo
 - `next` (`str`): one-line plain-language guidance and command/System Settings path.
 - `advanced`: includes `currentProcess` (for reference only; does not gate `ready`).
 
+### Usage Limits Snapshot (`quota`, 2.4.0+)
+
+```bash
+gemini-task-bridge quota [--json]                                  # Read cached .usage_quota.json snapshot
+gemini-task-bridge quota --refresh [--force] [--wait 25] [--json]  # Trigger on-demand AX refresh via daemon control plane
+```
+
+- **Passive capture**: During normal daemon `scan()` cycles (throttled to every 15s), if the `Gemini.app` Settings window is already open to **Usage limits / 用量限额**, the daemon snapshots the AX texts into `<ROOT>/.usage_quota.json` (`0o600`) with zero window disruption.
+- **On-demand refresh (`--refresh`)**: Enqueues a `refresh_usage_quota` control-plane request (30s cooldown unless `--force`; deferred automatically if `Gemini.app` is frontmost or tasks are in flight). Parses bilingual (`Current usage` / `当前用量`, `Weekly limit` / `每周限额`, reset times, and remaining AI credits).
+- **JSON fields**: `ok`, `available`, `capturedAt`, `source` (`passive` / `active`), `currentUsagePct`, `currentResetText`, `weeklyLimitPct`, `weeklyResetText`, `aiCreditsRemaining`, `appUpdatedText`, `staleSeconds`.
+
 ### Mode Switching
 
 ```bash
@@ -203,6 +214,7 @@ All CLI errors return structured JSON preserving the machine-readable `error` co
 | `send --wait` / `task wait` | Terminal success (`sent` with verified `message`, or `direct_t3`) | `wait_timeout` (still active in background) | Validation / gate / ACL / terminal failure (`failed`, `timed_out`, `unknown_timeout`, `not_found`) | `--return-on-attention` hit `needs_attention` |
 | `task status` | Status JSON returned (including structured `not_found`) | — | Invalid `taskId` or unreadable ledger | — |
 | `task read` | Verified `message` + `receipt` returned | — | Not completed / `direct_t3_has_no_gemini_reply` / `historical_payload_unavailable` / `archived_payload_corrupted` | — |
+| `quota` | Snapshot returned (cached or refreshed) | — | Control plane unavailable / refresh failed | `--refresh` still pending after `--wait` |
 | `service install` | Installed & bootstrapped | — | `conflicting_launchagent_for_root` or launchctl/config error | — |
 | `run` | Clean stop | — | Setup/config error | Daemon `.process.lock` already held |
 | `mcp` | Clean EOF shutdown | — | Invalid `--scope` / `--allow-pairs` / `--adapter-filter` or runtime gate failure | — |
@@ -272,7 +284,7 @@ Older pair records without `ownerScope`, `createdVia`, or `controlRequestId` rem
   {
     "schemaVersion": 1,
     "requestId": "<32 hex>",
-    "kind": "list_chats | create_pair",
+    "kind": "list_chats | create_pair | generate_image | refresh_usage_quota",
     "idempotencyKey": "<IDEMPOTENCY_KEY_RE>",
     "source": {"scope": "<scope or null>", "via": "cli | mcp"},
     "createdAt": "2026-11-27T00:00:00.000+00:00",
