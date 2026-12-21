@@ -23,9 +23,11 @@ IN_FLIGHT_META_BYTES = 32
 MAX_RESULTS = 500
 RETENTION_SECONDS = 7 * 24 * 60 * 60
 PAIR_LIMIT = 10
-KINDS = ("list_chats", "create_pair", "generate_image")
-UI_KINDS = ("create_pair", "generate_image")  # switch Gemini's window; run only when it is idle
+KINDS = ("list_chats", "create_pair", "generate_image", "refresh_usage_quota")
+UI_KINDS = ("create_pair", "generate_image", "refresh_usage_quota")  # switch Gemini's window; run only when it is idle
 TERMINAL = ("ok", "failed", "unconfirmed")
+USAGE_QUOTA_FILENAME = ".usage_quota.json"
+USAGE_QUOTA_COOLDOWN_SECONDS = 30.0
 
 
 def setup(bridge: tb.Bridge) -> None:
@@ -129,6 +131,9 @@ def _validate_request(data: Any, rid: str, *, in_flight: bool = False) -> dict[s
         raise tb.BridgeError("invalid_control_request")
     if data["kind"] == "list_chats" and data["params"]:
         raise tb.BridgeError("invalid_control_request")
+    if data["kind"] == "refresh_usage_quota":
+        if set(data["params"]) - {"force"} or ("force" in data["params"] and type(data["params"]["force"]) is not bool):
+            raise tb.BridgeError("invalid_control_request")
     return data
 
 
@@ -705,7 +710,7 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
                         tb.fsync_dir(path.parent)
                         continue
                     req = _read_request(root, path, rid, in_flight=True)
-                    if req["kind"] == "list_chats":
+                    if req["kind"] in ("list_chats", "refresh_usage_quota"):
                         _rename(path, _path(root, "inbox", rid))
                         continue
                 except (tb.BridgeError, OSError) as exc:
@@ -764,6 +769,9 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
             elif req["kind"] == "generate_image":
                 created = True
                 result = generate_image_with_ax(bridge, cfg, req["params"], probes, request=req)
+            elif req["kind"] == "refresh_usage_quota":
+                created = True
+                result = refresh_usage_quota_with_ax(bridge, cfg, req["params"], probes)
             else:
                 result = list_chats_with_ax(bridge, probes)
         except tb.BridgeError as exc:
@@ -833,6 +841,97 @@ def _public_image(status: dict[str, Any]) -> dict[str, Any]:
     if isinstance(out.get("result"), dict):
         out = {**out, "result": {k: v for k, v in out["result"].items() if k not in ("saved", "token")}}
     return out
+
+
+def read_cached_usage_quota(bridge: tb.Bridge) -> dict[str, Any] | None:
+    path = bridge.root / USAGE_QUOTA_FILENAME
+    try:
+        data = _read(path, MAX_REQUEST_BYTES)
+    except (FileNotFoundError, OSError, tb.BridgeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def save_usage_quota(bridge: tb.Bridge, payload: dict[str, Any]) -> dict[str, Any]:
+    record = {
+        "schemaVersion": 1,
+        "capturedAt": tb.now_iso(),
+        "source": payload.get("source") or "passive",
+        "currentUsagePct": payload.get("currentUsagePct"),
+        "currentResetText": payload.get("currentResetText"),
+        "weeklyUsagePct": payload.get("weeklyUsagePct"),
+        "weeklyResetText": payload.get("weeklyResetText"),
+        "aiCreditsRemaining": payload.get("aiCreditsRemaining"),
+        "updatedLabel": payload.get("updatedLabel"),
+    }
+    tb.atomic_json(bridge.root / USAGE_QUOTA_FILENAME, record)
+    return record
+
+
+def capture_usage_quota_passive(bridge: tb.Bridge, probes: dict[str, Any]) -> dict[str, Any] | None:
+    """Opportunistically read Gemini.app's Usage Limits window if already open, without blocking or activating."""
+    if (not probes.get("axTrusted") or probes.get("screenLocked")
+            or not probes.get("geminiRunning") or probes.get("geminiResponsive") is False):
+        return None
+    pid = probes.get("geminiPid")
+    if not pid:
+        return None
+    try:
+        with tb.file_lock(bridge.root / ".gemini_ui.lock", nonblocking=True):
+            ax = bridge.ax()
+            parsed = ax.read_open_usage_quota(pid)
+            if parsed is None:
+                return None
+            return save_usage_quota(bridge, parsed)
+    except Exception:
+        return None
+
+
+def refresh_usage_quota_with_ax(
+    bridge: tb.Bridge,
+    cfg: dict[str, Any],
+    params: dict[str, Any],
+    probes: dict[str, Any],
+) -> dict[str, Any]:
+    force = bool(params.get("force"))
+    if not force:
+        cached = read_cached_usage_quota(bridge)
+        if cached is not None:
+            stamp = _parse_stamp(cached.get("capturedAt"))
+            if stamp is not None:
+                age = (datetime.datetime.now(datetime.timezone.utc) - stamp).total_seconds()
+                if 0 <= age < USAGE_QUOTA_COOLDOWN_SECONDS:
+                    return {**cached, "cached": True}
+
+    if not probes.get("axTrusted"):
+        raise tb.BridgeError("ax_not_trusted")
+    if probes.get("screenLocked"):
+        raise tb.BridgeError("screen_locked")
+    if not probes.get("geminiRunning") or not probes.get("geminiPid"):
+        raise tb.BridgeError("gemini_not_running")
+    if probes.get("geminiResponsive") is False:
+        raise tb.BridgeError("gemini_not_responding")
+
+    pid = probes["geminiPid"]
+    with tb.file_lock(bridge.root / ".gemini_ui.lock"):
+        ax = bridge.ax()
+        ok, parsed, reason = ax.refresh_usage_quota(pid, click_refresh=True, allow_open_settings=True)
+    if not ok or parsed is None:
+        raise tb.BridgeError(reason or "usage_quota_refresh_failed")
+    return {**save_usage_quota(bridge, parsed), "cached": False}
+
+
+def run_quota_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:
+    if not getattr(args, "refresh", False):
+        cached = read_cached_usage_quota(bridge)
+        out = {"ok": True, "available": cached is not None, "quota": cached}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    params: dict[str, Any] = {"force": True} if getattr(args, "force", False) else {}
+    status = submit(bridge, cfg, "refresh_usage_quota", params, via="cli")
+    if not status["completed"]:
+        status = wait_for_request(bridge, status["requestId"], float(getattr(args, "wait", 25.0)))
+    return _cli_result(status, flatten=True)
 
 
 def run_image_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:

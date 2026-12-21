@@ -3143,6 +3143,99 @@ class BridgePhase1Tests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["agent"]["pid"], 222)
 
+    def test_parse_usage_quota_texts_bilingual_and_normalization(self) -> None:
+        zh = [
+            "用量限额",
+            "更新时间: 13 分钟前",
+            "当前用量",
+            "已使用 12%",
+            "重置时间: 18:55",
+            "每周限额",
+            "重置时间: 12月 2703:55",
+            "已使用 1%",
+            "使用 AI 点数",
+            "剩余点数: 0",
+        ]
+        parsed_zh = bridge_ax.parse_usage_quota_texts(zh)
+        self.assertIsNotNone(parsed_zh)
+        assert parsed_zh is not None
+        self.assertEqual(parsed_zh["currentUsagePct"], 12)
+        self.assertEqual(parsed_zh["currentResetText"], "18:55")
+        self.assertEqual(parsed_zh["weeklyUsagePct"], 1)
+        self.assertEqual(parsed_zh["weeklyResetText"], "12月27日 03:55")
+        self.assertEqual(parsed_zh["aiCreditsRemaining"], 0)
+        self.assertEqual(parsed_zh["updatedLabel"], "13 分钟前")
+
+        en = [
+            "Usage limits",
+            "Updated 5 minutes ago",
+            "Current usage",
+            "24% used",
+            "Resets at 20:10",
+            "Weekly limit",
+            "Resets Dec 28, 04:00",
+            "3% used",
+            "Use AI credits",
+            "Remaining credits: 50",
+        ]
+        parsed_en = bridge_ax.parse_usage_quota_texts(en)
+        self.assertIsNotNone(parsed_en)
+        assert parsed_en is not None
+        self.assertEqual(parsed_en["currentUsagePct"], 24)
+        self.assertEqual(parsed_en["weeklyUsagePct"], 3)
+        self.assertEqual(parsed_en["aiCreditsRemaining"], 50)
+        self.assertIsNone(bridge_ax.parse_usage_quota_texts(["General", "Appearance", "Shortcuts"]))
+
+    def test_usage_quota_passive_capture_and_cooldown(self) -> None:
+        import control_plane
+
+        with tempfile.TemporaryDirectory() as td:
+            bridge = tb.Bridge(root=Path(td).resolve())
+            bridge.setup()
+            cfg = bridge.config()
+            calls = {"refresh": 0}
+
+            class FakeAX:
+                def read_open_usage_quota(self, pid: int):
+                    return {
+                        "source": "passive",
+                        "currentUsagePct": 12,
+                        "currentResetText": "18:55",
+                        "weeklyUsagePct": 1,
+                        "weeklyResetText": "12月27日 03:55",
+                        "aiCreditsRemaining": 0,
+                        "updatedLabel": "刚刚",
+                    }
+
+                def refresh_usage_quota(self, pid: int, **kwargs):
+                    calls["refresh"] += 1
+                    return True, {
+                        "source": "active_refresh",
+                        "currentUsagePct": 15,
+                        "currentResetText": "18:55",
+                        "weeklyUsagePct": 2,
+                        "weeklyResetText": "12月27日 03:55",
+                        "aiCreditsRemaining": 0,
+                        "updatedLabel": "刚刚",
+                    }, ""
+
+            bridge.ax = lambda: FakeAX()
+            probes = {"axTrusted": True, "screenLocked": False, "geminiRunning": True, "geminiResponsive": True, "geminiPid": 999}
+
+            rec = control_plane.capture_usage_quota_passive(bridge, probes)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["currentUsagePct"], 12)
+            # Cooldown returns cached snapshot without invoking active AX refresh
+            res_cached = control_plane.refresh_usage_quota_with_ax(bridge, cfg, {}, probes)
+            self.assertTrue(res_cached["cached"])
+            self.assertEqual(res_cached["currentUsagePct"], 12)
+            self.assertEqual(calls["refresh"], 0)
+            # force=True bypasses cooldown
+            res_forced = control_plane.refresh_usage_quota_with_ax(bridge, cfg, {"force": True}, probes)
+            self.assertFalse(res_forced["cached"])
+            self.assertEqual(res_forced["currentUsagePct"], 15)
+            self.assertEqual(calls["refresh"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

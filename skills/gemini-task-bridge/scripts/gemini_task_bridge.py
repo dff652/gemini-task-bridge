@@ -39,7 +39,7 @@ import bridge_ax  # noqa: E402
 import error_catalog  # noqa: E402
 
 BRIDGE_VERSION = "2.3.2"
-BRIDGE_CAPABILITIES = ("local_adapter", "task_reservations", "sent_payload_store", "daemon_control_plane", "chat_image")
+BRIDGE_CAPABILITIES = ("local_adapter", "task_reservations", "sent_payload_store", "daemon_control_plane", "chat_image", "usage_quota")
 
 LEDGER_HARD_MAX_BYTES = 32 * 1024 * 1024
 LEDGER_INTAKE_MAX_BYTES = 28 * 1024 * 1024
@@ -3297,6 +3297,10 @@ class Bridge:
         self.process_in_flight(cfg, probes)
         self.process_outbox(cfg)
         control_plane.process_control(self, cfg, probes, recover=recover)
+        now_m = time.monotonic()
+        if now_m - getattr(self, "_last_passive_quota_mono", 0.0) >= 15.0:
+            self._last_passive_quota_mono = now_m
+            control_plane.capture_usage_quota_passive(self, probes)
         self.process_inbox(cfg, probes)
         self.reconcile_dispatching(cfg, probes, from_recover=False)
         self.process_outbox(cfg)
@@ -4805,6 +4809,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_svc = sub.add_parser("service", help="Manage LaunchAgent background daemon")
     p_svc.add_argument("svc_cmd", choices=("install", "uninstall", "restart", "status"))
 
+    p_q = sub.add_parser("quota", help="Read cached Gemini.app Usage Limits or trigger safe AX refresh")
+    p_q.add_argument("--refresh", action="store_true", help="Refresh Usage Limits via daemon control queue")
+    p_q.add_argument("--force", action="store_true", help="Bypass 30s refresh cooldown")
+    p_q.add_argument("--wait", type=float, default=25.0, help="Seconds to wait for daemon refresh result")
+    p_q.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -4864,6 +4874,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.svc_cmd == "status":
                 print(json.dumps({"agent": agent_info(root=bridge.root), "daemonHealth": bridge.read_health()}, ensure_ascii=False, indent=2))
                 return 0
+        if args.cmd == "quota":
+            import control_plane
+
+            bridge.setup()
+            return control_plane.run_quota_cli(bridge, bridge.config(), args)
         return 2
     except Exception as exc:
         err = str(exc) if isinstance(exc, BridgeError) else f"{type(exc).__name__}:{exc}"

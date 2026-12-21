@@ -2159,6 +2159,327 @@ class MacOSAXBridge:
             return True, actual_title, "auto_titled"
         return False, "gemini_in_use", ""
 
+    # ── Usage Limits (用量限额) passive + on-demand AX capture ────────────────
+
+    def _find_settings_window(self, app_el: int) -> int | None:
+        """Return retained AXWindow handle for Gemini's Settings window if currently open."""
+        wins_ref = self._copy_attr(app_el, "AXWindows")
+        if not wins_ref:
+            return None
+        settings_titles = {
+            "设置", "偏好设置", "用量限额", "常规", "外观", "快捷键", "任务", "扩展程序", "权限", "关于",
+            "settings", "preferences", "usage limits", "general", "appearance", "shortcuts", "tasks",
+            "extensions", "permissions", "about",
+        }
+        try:
+            if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                return None
+            count = int(self.cf.CFArrayGetCount(wins_ref))
+            for i in range(count):
+                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                if self._get_str(w, "AXSubrole") != "AXStandardWindow":
+                    continue
+                if self._is_minichat_window(w):
+                    continue
+                title = self._get_str(w, "AXTitle").strip()
+                if title.lower() in settings_titles:
+                    self.cf.CFRetain(w)
+                    return w
+                # Fallback: check if window contains usage-limits sidebar/pane markers (and not task filter menu)
+                has_task_filter = self._find_element(
+                    w,
+                    lambda el, _r: self._get_str(el, "AXIdentifier") == "sidebar.taskFilterMenu",
+                    skip_outline=False,
+                    max_depth=6,
+                )
+                if has_task_filter is not None:
+                    self.cf.CFRelease(has_task_filter)
+                    continue
+                marker = self._find_element(
+                    w,
+                    lambda el, _r: (self._get_str(el, "AXValue").strip().lower() in ("用量限额", "usage limits", "当前用量", "current usage")
+                                    or self._get_str(el, "AXTitle").strip().lower() in ("用量限额", "usage limits")),
+                    skip_outline=False,
+                    max_depth=10,
+                )
+                if marker is not None:
+                    self.cf.CFRelease(marker)
+                    self.cf.CFRetain(w)
+                    return w
+            return None
+        finally:
+            self.cf.CFRelease(wins_ref)
+
+    def _collect_window_texts(self, win_el: int) -> list[str]:
+        texts: list[str] = []
+
+        def _visit(el: int, _role: str) -> bool:
+            for attr in ("AXValue", "AXTitle", "AXDescription"):
+                val = self._get_str(el, attr).strip()
+                if val and val not in texts:
+                    texts.append(val)
+            return False
+
+        self._walk(win_el, _visit, skip_outline=False, max_depth=16, max_nodes=320)
+        return texts
+
+    def _open_settings_via_menubar(self, app_el: int) -> bool:
+        mb = self._copy_attr(app_el, "AXMenuBar")
+        if not mb:
+            return False
+        try:
+            item = self._find_element(
+                mb,
+                lambda el, r: r == "AXMenuItem" and (
+                    self._get_str(el, "AXTitle").strip().lower().rstrip(".…") in ("settings", "preferences", "设置", "偏好设置")
+                ),
+                skip_outline=False,
+                max_depth=5,
+            )
+            if item is None:
+                return False
+            try:
+                return self.perform_action(item, "AXPress") == 0
+            finally:
+                self.cf.CFRelease(item)
+        finally:
+            self.cf.CFRelease(mb)
+
+    def _select_usage_limits_pane(self, win_el: int) -> bool:
+        targets = {"用量限额", "usage limits", "usage"}
+        el = self._find_element(
+            win_el,
+            lambda e, r: (
+                r in ("AXButton", "AXCell", "AXRow", "AXStaticText", "AXGroup")
+                and (
+                    self._get_str(e, "AXTitle").strip().lower() in targets
+                    or self._get_str(e, "AXValue").strip().lower() in targets
+                    or self._get_str(e, "AXDescription").strip().lower() in targets
+                )
+            ),
+            skip_outline=False,
+            max_depth=12,
+        )
+        if el is None:
+            return False
+        try:
+            if self.perform_action(el, "AXPress") == 0:
+                return True
+            # Walk up to clickable parent row/cell/button if static text wasn't directly pressable
+            cur = el
+            self.cf.CFRetain(cur)
+            try:
+                for _ in range(4):
+                    parent = self._copy_attr(cur, "AXParent")
+                    self.cf.CFRelease(cur)
+                    if not parent:
+                        return False
+                    cur = parent
+                    role = self._get_str(cur, "AXRole")
+                    if role == "AXRow":
+                        if int(self.ax.AXUIElementSetAttributeValue(cur, self._attr("AXSelected"), self._k_true)) == 0:
+                            return True
+                    if self.perform_action(cur, "AXPress") == 0:
+                        return True
+            finally:
+                if cur:
+                    self.cf.CFRelease(cur)
+            return False
+        finally:
+            self.cf.CFRelease(el)
+
+    def _press_settings_refresh_button(self, win_el: int) -> bool:
+        btn = self._find_element(
+            win_el,
+            lambda el, r: r == "AXButton" and any(
+                k in (
+                    self._get_str(el, "AXTitle").lower() + " "
+                    + self._get_str(el, "AXDescription").lower() + " "
+                    + self._get_str(el, "AXHelp").lower() + " "
+                    + self._get_str(el, "AXIdentifier").lower()
+                )
+                for k in ("refresh", "reload", "刷新")
+            ),
+            skip_outline=False,
+            max_depth=12,
+        )
+        if btn is None:
+            return False
+        try:
+            return self.perform_action(btn, "AXPress") == 0
+        finally:
+            self.cf.CFRelease(btn)
+
+    def _close_window(self, win_el: int) -> bool:
+        close_btn = self._copy_attr(win_el, "AXCloseButton")
+        if close_btn:
+            try:
+                return self.perform_action(close_btn, "AXPress") == 0
+            finally:
+                self.cf.CFRelease(close_btn)
+        return False
+
+    def read_open_usage_quota(self, pid: int) -> dict[str, Any] | None:
+        """Pure passive read: inspects an already-open Settings -> Usage Limits window without clicking or activating."""
+        app_el = self._app_el(pid)
+        try:
+            win = self._find_settings_window(app_el)
+            if win is None:
+                return None
+            try:
+                parsed = parse_usage_quota_texts(self._collect_window_texts(win))
+                if parsed is not None:
+                    parsed["source"] = "passive"
+                return parsed
+            finally:
+                self.cf.CFRelease(win)
+        finally:
+            self.cf.CFRelease(app_el)
+
+    def refresh_usage_quota(
+        self,
+        pid: int,
+        *,
+        click_refresh: bool = True,
+        allow_open_settings: bool = True,
+    ) -> tuple[bool, dict[str, Any] | None, str]:
+        """On-demand safe read of Gemini.app Settings -> Usage Limits with foreground protection & restoration."""
+        if self.is_frontmost(pid):
+            return False, None, "gemini_in_use"
+        prev_front = self._frontmost_pid()
+        was_hidden = self.is_hidden(pid)
+        opened_by_us = False
+        app_el = self._app_el(pid)
+        win: int | None = None
+        try:
+            win = self._find_settings_window(app_el)
+            if win is None:
+                if not allow_open_settings:
+                    return False, None, "settings_window_closed"
+                if not self._open_settings_via_menubar(app_el):
+                    return False, None, "settings_menu_not_found"
+                opened_by_us = True
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    win = self._find_settings_window(app_el)
+                    if win is not None:
+                        break
+                    time.sleep(0.1)
+                if win is None:
+                    return False, None, "settings_window_timeout"
+
+            parsed = parse_usage_quota_texts(self._collect_window_texts(win))
+            if parsed is None:
+                self._select_usage_limits_pane(win)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    parsed = parse_usage_quota_texts(self._collect_window_texts(win))
+                    if parsed is not None:
+                        break
+                    time.sleep(0.15)
+
+            if click_refresh and self._press_settings_refresh_button(win):
+                time.sleep(1.2)
+                refreshed = parse_usage_quota_texts(self._collect_window_texts(win))
+                if refreshed is not None:
+                    parsed = refreshed
+
+            if parsed is None:
+                return False, None, "usage_quota_parse_failed"
+            parsed["source"] = "active_refresh" if opened_by_us else "open_window_refresh"
+            return True, parsed, ""
+        finally:
+            if win is not None:
+                try:
+                    if opened_by_us:
+                        self._close_window(win)
+                finally:
+                    self.cf.CFRelease(win)
+            self.cf.CFRelease(app_el)
+            if opened_by_us:
+                if prev_front and prev_front != pid:
+                    self._activate_pid(prev_front)
+                if was_hidden:
+                    self.set_hidden(pid, True)
+
+
+def _normalize_reset_text(raw: str) -> str:
+    txt = re.sub(r"^(?:重置时间|resets?(?:\s+at)?)\s*[:：]?\s*", "", raw.strip(), flags=re.I)
+    # Normalize "12月 2703:55" -> "12月27日 03:55"
+    txt = re.sub(r"(\d{1,2})月\s*(\d{1,2})(\d{2}:\d{2})", r"\1月\2日 \3", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt
+
+
+def parse_usage_quota_texts(texts: list[str]) -> dict[str, Any] | None:
+    """Parse bilingual (ZH/EN) Gemini.app Settings -> Usage Limits AX text list."""
+    if not texts:
+        return None
+    cleaned = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    joined_lower = "\n".join(cleaned).lower()
+    if not any(k in joined_lower for k in ("当前用量", "每周限额", "用量限额", "current usage", "weekly limit", "usage limits")):
+        return None
+
+    section: str | None = None
+    current_pct: int | None = None
+    current_reset: str | None = None
+    weekly_pct: int | None = None
+    weekly_reset: str | None = None
+    ai_credits: int | None = None
+    updated_label: str | None = None
+
+    pct_re = re.compile(r"(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used|(\d{1,3})\s*%)", re.I)
+    credits_re = re.compile(r"(?:剩余点数|remaining\s+credits?|credits?\s+remaining)\s*[:：]?\s*(\d+)", re.I)
+    updated_re = re.compile(r"^(?:更新时间|updated)\s*[:：]?\s*(.+)$", re.I)
+
+    for line in cleaned:
+        low = line.lower()
+        if any(k in low for k in ("当前用量", "current usage")):
+            section = "current"
+        elif any(k in low for k in ("每周限额", "weekly limit")):
+            section = "weekly"
+        elif any(k in low for k in ("使用 ai 点数", "ai 点数", "ai credits", "use ai credits")):
+            section = "credits"
+        elif any(k in low for k in ("高级设置", "advanced settings", "自动选择模型", "smart model")):
+            section = "other"
+
+        m_upd = updated_re.match(line)
+        if m_upd and updated_label is None:
+            updated_label = m_upd.group(1).strip()
+
+        m_cred = credits_re.search(line)
+        if m_cred:
+            ai_credits = int(m_cred.group(1))
+            continue
+
+        if section in ("current", "weekly"):
+            m_pct = pct_re.search(line)
+            if m_pct:
+                val = int(next(g for g in m_pct.groups() if g is not None))
+                if 0 <= val <= 100:
+                    if section == "current" and current_pct is None:
+                        current_pct = val
+                    elif section == "weekly" and weekly_pct is None:
+                        weekly_pct = val
+            if any(k in low for k in ("重置时间", "reset")):
+                rt = _normalize_reset_text(line)
+                if rt:
+                    if section == "current" and current_reset is None:
+                        current_reset = rt
+                    elif section == "weekly" and weekly_reset is None:
+                        weekly_reset = rt
+
+    if current_pct is None and weekly_pct is None:
+        return None
+    return {
+        "currentUsagePct": current_pct,
+        "currentResetText": current_reset,
+        "weeklyUsagePct": weekly_pct,
+        "weeklyResetText": weekly_reset,
+        "aiCreditsRemaining": ai_credits,
+        "updatedLabel": updated_label,
+    }
+
 
 class DiagnosticLogWatcher:
     """Incrementally tails Gemini diagnostic*.log files across rotations."""
