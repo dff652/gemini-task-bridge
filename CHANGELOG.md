@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.0
+
+- **Gemini.app Usage Limits capture (`quota`)**: Background daemon passively reads an already-open `Gemini.app` **Settings → Usage Limits** (`用量限额`) window every 15 s without activating or stealing focus, and supports on-demand control-plane refresh (`gemini-task-bridge quota --refresh --json`) under `.gemini_ui.lock` with foreground protection, idle gating, 30 s cooldown, and bilingual (ZH/EN) parsing into `.usage_quota.json`.
+- **Throttled parallel multi-session execution**: Added hot-reloaded `in_progress_card_probe_seconds` (default `20.0`, valid `0–300`) to throttle background confirmation-card window switches to at most 1 per scan cycle during `max_parallel_tasks: 2–4` runs while keeping sidebar `needs_attention` and completion detection immediate.
+- **Rename sheet self-activation protection**: Dismisses modal rename sheets if `Gemini.app` self-activates on a visible window during `gemini_pair_init`, restores prior foreground focus/hidden state, and falls back cleanly to `titleMode: "auto_titled"`.
+- **Hardened LaunchAgent in-place upgrades**: `service install` waits for `launchctl bootout` to finish unloading before running `bootstrap` and retries transient bootstrap races.
+- **Updated `SKILL.md` best practices**: Added the **Coder vs. Executor Split** (delegate deep analysis and code editing to `Gemini.app`; keep builds, tests, runtime checks, and `git` mutations on the local AI host), multi-agent queued fan-out guide, multi-host skill symlink instructions, and recommended `Gemini.app` → Settings → Tasks toggles for large repositories.
+
 ## 2.3.2
 
 - New image jobs, pair creation and task dispatch wait while Gemini is frontmost. The bridge no longer uses File → Open App to reopen a closed main window.

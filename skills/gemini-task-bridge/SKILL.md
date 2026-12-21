@@ -5,7 +5,7 @@ license: MIT
 metadata:
   short-description: Unofficial macOS bridge to Gemini Desktop Task mode for Claude Code, Codex, Antigravity, and T3 Code
   platform: macos
-  version: "2.3.2"
+  version: "2.4.0"
 ---
 
 # Gemini Task Bridge (`gemini-task-bridge`)
@@ -104,6 +104,22 @@ On `workspace_not_bookmarked_in_gemini`, ask the user to select that folder once
 - **Long tasks:** the bridge gives up after 30 minutes unless you pass `max_task_minutes` (CLI `--max-task-minutes`). A timed-out result carries `partialMessage` with what Gemini wrote so far. Prefer splitting work into tasks under ~20 minutes.
 - **Workspace files:** Gemini reads the workspace folder as it is on disk right now. Check out the branch you want reviewed before sending.
 - **`captureChannel: ax_capture_stopped`** in a receipt means Gemini's answer was stopped part-way; the message is partial.
+- **Usage quota snapshot:** Run `gemini-task-bridge quota --json` to read the cached `Gemini.app` Usage Limits snapshot (pass `--refresh` when idle to trigger a safe AX refresh).
+
+### Recommended Execution Pattern: Coder vs. Executor Split
+
+For highest reliability and throughput—especially during unattended or parallel runs—split responsibilities cleanly between `Gemini.app` and the local AI host (Antigravity / Claude Code / Codex):
+
+- **Delegate to `Gemini.app` (Brain / Coder):** Deep codebase analysis, architecture/design review, multi-file implementation, refactoring, and documentation edits—**do not ask Gemini to run builds, unit tests, dev servers, Docker, SSH, or `git` commands**.
+- **Keep on the Local AI Host (Executor / Verifier):** Running builds, unit/integration tests, linters, browser checks, inspecting `git diff`, and `git commit` / `git push`.
+- **Why this is optimal:** Asking `Gemini.app` to run shell commands (`run_command`) is the #1 trigger of blocking `needs_attention` approval cards and sandbox environment mismatches (missing venv/nvm/Docker/SSH/proxy). Keeping Gemini focused on reading & editing eliminates most approval popups and maximizes parallel reasoning throughput.
+
+**5 High-Leverage Prompt Guardrails:**
+1. **Supply exact file paths upfront:** Use fast local search in the host first and pass explicit absolute file paths in the prompt—this eliminates dozens of exploratory `view_file` / `grep_search` turns in `Gemini.app` and cuts task latency by 2–3×.
+2. **Enforce strict write boundaries (or `git worktree`):** When running `max_parallel_tasks: 2–4`, explicitly state which directories/files each task may edit and which are forbidden, or isolate parallel tracks in lightweight local `git worktree`s (which also avoids `>100,000`-file `node_modules`/`.venv` backup limits).
+3. **Forbid irreversible side effects in Gemini prompts:** Explicitly instruct Gemini not to run `git commit`, `git push`, network requests, or destructive shell commands; verify diffs locally before committing.
+4. **Require a structured handoff block:** Ask Gemini to end its reply with (a) modified file paths + concise summary, (b) exact build/test commands for the host to execute, and (c) open risks or edge cases.
+5. **Reuse a fixed role pool, then rotate cleanly:** Reuse 3–4 role pairs (`pool-arch`, `pool-backend`, `pool-frontend`, `pool-review`) to avoid frequent `gemini_pair_init`, and `pair remove` + recreate a pair after ~10–15 turns or major topic changes to prevent stale context drift.
 
 ### Multi-Agent / Multi-Session Queued Fan-Out
 
