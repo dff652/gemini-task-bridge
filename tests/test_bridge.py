@@ -3236,6 +3236,78 @@ class BridgePhase1Tests(unittest.TestCase):
             self.assertEqual(res_forced["currentUsagePct"], 15)
             self.assertEqual(calls["refresh"], 1)
 
+    def test_usage_quota_queue_dedup_coalesce_and_busy_fast_return(self) -> None:
+        import argparse
+        import contextlib
+        import control_plane
+
+        with tempfile.TemporaryDirectory() as td:
+            bridge = tb.Bridge(root=Path(td).resolve())
+            bridge.setup()
+            cfg = bridge.config()
+            probes = {"axTrusted": True, "screenLocked": False, "geminiRunning": True, "geminiResponsive": True, "geminiPid": 999}
+            bridge.write_health(probes, cfg)
+
+            # 1) Repeated anonymous submits coalesce onto the same pending request
+            s1 = control_plane.submit(bridge, cfg, "refresh_usage_quota", {"force": True}, via="cli")
+            s2 = control_plane.submit(bridge, cfg, "refresh_usage_quota", {"force": True}, via="cli")
+            self.assertEqual(s1["requestId"], s2["requestId"])
+            inbox_files = list((bridge.root / "control" / "inbox").glob("*.json"))
+            self.assertEqual(len(inbox_files), 1)
+
+            # 2) run_quota_cli returns immediately with reason=tasks_in_flight when tasks are active
+            bridge._active_in_flight_by_pair = lambda: {"pair-a": "task-1"}
+            args = argparse.Namespace(refresh=True, force=True, wait=20.0)
+            out = io.StringIO()
+            t0 = time.monotonic()
+            with contextlib.redirect_stdout(out):
+                rc = control_plane.run_quota_cli(bridge, cfg, args)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 3)
+            self.assertLess(elapsed, 2.0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["status"], "pending")
+            self.assertEqual(payload["reason"], "tasks_in_flight")
+            self.assertEqual(payload["activeTasks"], 1)
+            self.assertTrue(payload["queued"])
+            self.assertEqual(payload["requestId"], s1["requestId"])
+
+            # 3) Even if a second request with explicit idempotency key is queued, process_control runs AX once
+            s3 = control_plane.submit(
+                bridge, cfg, "refresh_usage_quota", {"force": True}, via="cli", idempotency_key="explicit-key-2"
+            )
+            self.assertNotEqual(s3["requestId"], s1["requestId"])
+            bridge._active_in_flight_by_pair = lambda: {}
+            calls = {"refresh": 0}
+
+            class FakeAX:
+                def is_frontmost(self, pid: int) -> bool:
+                    return False
+
+                def list_conversations(self, pid: int) -> dict:
+                    return {"conversations": []}
+
+                def refresh_usage_quota(self, pid: int, **kwargs):
+                    calls["refresh"] += 1
+                    return True, {
+                        "source": "active_refresh",
+                        "currentUsagePct": 42,
+                        "currentResetText": "21:00",
+                        "weeklyUsagePct": 9,
+                        "weeklyResetText": "12月27日 03:55",
+                        "aiCreditsRemaining": 0,
+                        "updatedLabel": "刚刚",
+                    }, ""
+
+            bridge.ax = lambda: FakeAX()
+            control_plane.process_control(bridge, cfg, probes)
+            self.assertEqual(calls["refresh"], 1)
+            done1 = control_plane.wait_for_request(bridge, s1["requestId"], 0.1)
+            done3 = control_plane.wait_for_request(bridge, s3["requestId"], 0.1)
+            self.assertTrue(done1["ok"] and done3["ok"])
+            self.assertEqual(done1["result"]["currentUsagePct"], 42)
+            self.assertEqual(done3["result"]["currentUsagePct"], 42)
+
 
 if __name__ == "__main__":
     unittest.main()

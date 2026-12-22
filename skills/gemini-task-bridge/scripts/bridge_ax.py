@@ -2220,7 +2220,7 @@ class MacOSAXBridge:
                     texts.append(val)
             return False
 
-        self._walk(win_el, _visit, skip_outline=False, max_depth=16, max_nodes=320)
+        self._walk(win_el, _visit, skip_outline=False, max_depth=20, max_nodes=600)
         return texts
 
     def _open_settings_via_menubar(self, app_el: int) -> bool:
@@ -2246,23 +2246,58 @@ class MacOSAXBridge:
             self.cf.CFRelease(mb)
 
     def _select_usage_limits_pane(self, win_el: int) -> bool:
-        targets = {"用量限额", "usage limits", "usage"}
+        exact_targets = {"用量限额", "usage limits", "usage"}
+        substr_targets = ("用量限额", "usage limits")
+
+        def _matches_target(raw: str) -> bool:
+            low = raw.strip().lower()
+            if not low:
+                return False
+            return low in exact_targets or any(t in low for t in substr_targets)
+
         el = self._find_element(
             win_el,
             lambda e, r: (
-                r in ("AXButton", "AXCell", "AXRow", "AXStaticText", "AXGroup")
+                r in ("AXButton", "AXRadioButton", "AXTabButton", "AXCell", "AXRow", "AXStaticText", "AXGroup", "AXUnknown")
                 and (
-                    self._get_str(e, "AXTitle").strip().lower() in targets
-                    or self._get_str(e, "AXValue").strip().lower() in targets
-                    or self._get_str(e, "AXDescription").strip().lower() in targets
+                    _matches_target(self._get_str(e, "AXTitle"))
+                    or _matches_target(self._get_str(e, "AXValue"))
+                    or _matches_target(self._get_str(e, "AXDescription"))
                 )
             ),
             skip_outline=False,
-            max_depth=12,
+            max_depth=16,
         )
         if el is None:
             return False
         try:
+            role0 = self._get_str(el, "AXRole")
+            # For macOS SwiftUI NavigationSplitView sidebars, items are often AXUnknown/AXStaticText
+            # inside AXCell -> AXRow (AXOutlineRow), where AXPress on the leaf returns 0 without
+            # changing selection; select the enclosing AXRow via AXSelected first.
+            selected_row = False
+            if role0 in ("AXUnknown", "AXStaticText", "AXCell", "AXGroup", "AXRow"):
+                cur = el
+                self.cf.CFRetain(cur)
+                try:
+                    for depth in range(5):
+                        r = self._get_str(cur, "AXRole")
+                        if r == "AXRow":
+                            if int(self.ax.AXUIElementSetAttributeValue(cur, self._attr("AXSelected"), self._k_true)) == 0:
+                                selected_row = True
+                                break
+                        if depth == 4:
+                            break
+                        parent = self._copy_attr(cur, "AXParent")
+                        self.cf.CFRelease(cur)
+                        cur = parent
+                        if not cur:
+                            break
+                finally:
+                    if cur:
+                        self.cf.CFRelease(cur)
+            if selected_row:
+                return True
             if self.perform_action(el, "AXPress") == 0:
                 return True
             # Walk up to clickable parent row/cell/button if static text wasn't directly pressable
@@ -2371,11 +2406,16 @@ class MacOSAXBridge:
             parsed = parse_usage_quota_texts(self._collect_window_texts(win))
             if parsed is None:
                 self._select_usage_limits_pane(win)
-                deadline = time.monotonic() + 3.0
+                started = time.monotonic()
+                retried_select = False
+                deadline = started + 5.0
                 while time.monotonic() < deadline:
                     parsed = parse_usage_quota_texts(self._collect_window_texts(win))
                     if parsed is not None:
                         break
+                    if not retried_select and time.monotonic() - started >= 1.5:
+                        retried_select = True
+                        self._select_usage_limits_pane(win)
                     time.sleep(0.15)
 
             if click_refresh and self._press_settings_refresh_button(win):

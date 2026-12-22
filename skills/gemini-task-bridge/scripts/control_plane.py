@@ -194,6 +194,24 @@ def _status(root: Path, rid: str) -> dict[str, Any]:
     return {**_pending(rid), "completed": True, "status": "unconfirmed", "error": "control_request_unconfirmed"}
 
 
+def _find_pending_request(root: Path, kind: str) -> str | None:
+    """Return requestId of an existing live inbox/in_flight request of the given kind (caller holds .queue.lock)."""
+    for state in ("in_flight", "inbox"):
+        for path in sorted((root / state).glob("*.json")):
+            rid = path.stem
+            if not tb.PAIR_UID_RE.fullmatch(rid):
+                continue
+            try:
+                if _read_done(root, rid) is not None:
+                    continue
+                req = _read_request(root, path, rid, in_flight=state == "in_flight")
+            except (FileNotFoundError, OSError, tb.BridgeError):
+                continue
+            if req.get("kind") == kind:
+                return rid
+    return None
+
+
 def submit(
     bridge: tb.Bridge, cfg: dict[str, Any], kind: str, params: dict[str, Any], *,
     via: str, scope: str | None = None, idempotency_key: str | None = None,
@@ -227,6 +245,10 @@ def submit(
                     return status
             # A confirmed failure can be retried with this key. Keep the old
             # receipt queryable by requestId.
+        if kind == "refresh_usage_quota" and idempotency_key is None:
+            existing_rid = _find_pending_request(root, kind)
+            if existing_rid is not None:
+                return _pending(existing_rid)
         if not daemon_available(bridge, cfg):
             raise tb.BridgeError("control_plane_unavailable")
         if kind == "generate_image" and not daemon_available(bridge, cfg, "chat_image"):
@@ -782,6 +804,26 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
             _finish(root, path, rid, req, "failed", error=str(exc), **extra)
         else:
             _finish(root, path, rid, req, "ok", result=result)
+            if req["kind"] == "refresh_usage_quota":
+                # Coalesce any other queued refresh_usage_quota requests onto this fresh snapshot
+                for other_queued in queue:
+                    other_rid = other_queued.stem
+                    if other_rid == rid or not tb.PAIR_UID_RE.fullmatch(other_rid):
+                        continue
+                    with tb.file_lock(root / ".queue.lock", private=True):
+                        try:
+                            if _read_done(root, other_rid) is not None:
+                                other_queued.unlink()
+                                continue
+                            other_req = _read_request(root, other_queued, other_rid)
+                        except (FileNotFoundError, OSError, tb.BridgeError):
+                            continue
+                        if other_req.get("kind") != "refresh_usage_quota":
+                            continue
+                    try:
+                        _finish(root, other_queued, other_rid, other_req, "ok", result=result)
+                    except (FileNotFoundError, OSError, tb.BridgeError):
+                        pass
     _prune(root)
 
 
@@ -930,7 +972,24 @@ def run_quota_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:
     params: dict[str, Any] = {"force": True} if getattr(args, "force", False) else {}
     status = submit(bridge, cfg, "refresh_usage_quota", params, via="cli")
     if not status["completed"]:
-        status = wait_for_request(bridge, status["requestId"], float(getattr(args, "wait", 25.0)))
+        in_flight = bridge._active_in_flight_by_pair()
+        if in_flight:
+            status = {
+                **status,
+                "reason": "tasks_in_flight",
+                "activeTasks": len(in_flight),
+                "queued": True,
+            }
+        else:
+            status = wait_for_request(bridge, status["requestId"], float(getattr(args, "wait", 25.0)))
+            if not status["completed"]:
+                in_flight_after = bridge._active_in_flight_by_pair()
+                status = {
+                    **status,
+                    "reason": "tasks_in_flight" if in_flight_after else "gemini_busy",
+                    "activeTasks": len(in_flight_after),
+                    "queued": True,
+                }
     return _cli_result(status, flatten=True)
 
 
