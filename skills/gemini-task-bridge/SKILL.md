@@ -5,7 +5,7 @@ license: MIT
 metadata:
   short-description: Unofficial macOS bridge to Gemini Desktop Task mode for Claude Code, Codex, Antigravity, and T3 Code
   platform: macos
-  version: "2.4.0"
+  version: "2.4.1"
 ---
 
 # Gemini Task Bridge (`gemini-task-bridge`)
@@ -92,16 +92,17 @@ On `workspace_not_bookmarked_in_gemini`, ask the user to select that folder once
 
 ## Workflow 3 — Dispatch, Wait & Read Replies
 
-- **MCP (preferred):** `gemini_health`, `gemini_pairs`, `gemini_list_chats`, `gemini_pair_init`, `gemini_send` *(non-blocking by default → `taskId`; optional `max_task_minutes` `1..1440`, default 30)*, `gemini_wait` *(chunked `1..300s`)*, `gemini_read`. Accepts snake_case and camelCase aliases (`pairId`, `taskId`, `idempotencyKey`, `maxTaskMinutes`).
+- **MCP (preferred):** `gemini_health`, `gemini_pairs`, `gemini_list_chats`, `gemini_pair_init`, `gemini_send` *(non-blocking by default → `taskId`; optional `max_task_minutes` `1..1440`, default 30)*, `gemini_wait` *(chunked `1..300s`)*, `gemini_read`, `gemini_collect` *(re-harvest late/missed replies for timed-out tasks)*. Accepts snake_case and camelCase aliases (`pairId`, `taskId`, `idempotencyKey`, `maxTaskMinutes`, `allowPartial`).
 - **CLI:**
   ```bash
   gemini-task-bridge send --pair "<pair-id>" --idempotency-key "req-001" --message "Review /abs/path/to/spec.md"
   gemini-task-bridge task wait "<taskId>" --timeout 120 --return-on-attention --json
   gemini-task-bridge task read "<taskId>" --json
+  gemini-task-bridge task collect "<taskId>" [--allow-partial] --json
   ```
 - **Rules:** Never hand-write `[[T3_BRIDGE_START:` / `[[T3_BRIDGE_DONE:` sentinels or `outbox/*.json` instructions; always pass absolute paths; custom `--task-id` cannot end with `.receipt`.
-- **One task at a time:** all pairs share one Gemini window, so tasks run one after another (FIFO per pair, then across pairs). Sending several tasks at once is fine; they wait as `queued`. Raising `max_parallel_tasks` in `bridge_config.json` is possible but can freeze Gemini.app.
-- **Long tasks:** the bridge gives up after 30 minutes unless you pass `max_task_minutes` (CLI `--max-task-minutes`). A timed-out result carries `partialMessage` with what Gemini wrote so far. Prefer splitting work into tasks under ~20 minutes.
+- **Queue ordering & concurrency:** `inbox/` dispatches strictly in FIFO enqueue order (by creation timestamp and monotonic sequence). All pairs share one Gemini window (`max_parallel_tasks: 1` by default). Raising `max_parallel_tasks` to `2–4` in `bridge_config.json` is supported alongside `in_progress_card_probe_seconds` (default `20s`, throttling background chat switches to at most 1 per scan cycle) for non-overlapping multi-session runs, though `1` remains the safest default when tasks share files or when you want zero background window switching.
+- **Long tasks & late recovery:** the bridge gives up after 30 minutes unless you pass `max_task_minutes` (CLI `--max-task-minutes`). On timeout, it captures `partialMessage` (switching to an off-screen chat once Gemini is idle) and keeps watching for `late_capture_grace_seconds` (default 600 s / 10 min) to auto-recover late `DONE` replies for local pairs. You can also run `gemini-task-bridge task collect <taskId>` (or MCP `gemini_collect`) anytime to re-harvest a late reply from the chat. Prefer splitting work into tasks under ~20 minutes.
 - **Workspace files:** Gemini reads the workspace folder as it is on disk right now. Check out the branch you want reviewed before sending.
 - **`captureChannel: ax_capture_stopped`** in a receipt means Gemini's answer was stopped part-way; the message is partial.
 - **Usage quota snapshot:** Run `gemini-task-bridge quota --json` to read the cached `Gemini.app` Usage Limits snapshot (pass `--refresh` when idle to trigger a safe AX refresh).
@@ -172,7 +173,7 @@ Every v2.2 CLI and MCP error returns `error`, `message`, and `fix` (localized vi
 | `gemini_not_running` | `Gemini.app` is closed | Ask user to open `Gemini.app` and re-check `doctor`. |
 | `blockedReason: gemini_not_responding` | `Gemini.app` is running but its window is frozen; the queue is on hold | With the user's OK run `pkill -x Gemini; sleep 2; open -a Gemini`. Queued tasks continue; do not resend. |
 | `gemini_response_stopped` | Gemini's answer was stopped before any text appeared | Make sure nobody pressed Stop or changed the model in that chat, then resend. |
-| `max_task_wait_exceeded` | Task ran past its wait limit | Use `partialMessage` if present; resend smaller or with a larger `max_task_minutes`. |
+| `max_task_wait_exceeded` | Task ran past its wait limit | Use `partialMessage` if present, wait for auto late recovery (`late_capture_grace_seconds`), run `task collect <taskId>` / `gemini_collect`, or resend smaller / with a larger `max_task_minutes`. |
 | `screen_locked` | Mac display is locked | Wait for unlock; queues resume automatically. Enable "Keep this Mac awake to run tasks" in `Gemini.app` → Settings → Tasks for unattended runs. |
 | `control_plane_unavailable` | Daemon stopped/stale or pre-v2.2 | Run `doctor` and follow `next`. |
 | `control_request_timeout` (exit `3`) | Control op still running | Re-call `gemini_pair_init` with same params or run `pair request <requestId> --wait 60 --json`. |

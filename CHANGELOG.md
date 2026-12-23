@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.1
+
+- **Fix Gemini.app 1.159+ rich Markdown/table reply capture**: Gemini 1.159+ renders Markdown-table/rich replies inside an `AXGroup` (`AXDescription` contains full clean Markdown, with child read-only `AXTextArea` blocks) instead of `AXStaticText`, and updated Chinese disclaimer/button chrome (`Gemini 是一款 AI 工具，其回答未必正确无误。`, `复制回答`, `复制表格`). `bridge_ax.poll_conversation()` now extracts `AXGroup.AXDescription` without duplicating child text or leaking footer chrome.
+- **Strict FIFO inbox ordering**: `submit_task()` records a monotonic `enqueueSeq` under `.ledger.lock` alongside `createdAt`, and `process_inbox()` sorts queued tasks by `(createdAt, enqueueSeq, mtime_ns, name)` instead of filename—fixing out-of-order dispatch for tasks enqueued in the same second.
+- **Off-screen timeout partial capture & late reply recovery (`task collect` / `gemini_collect`)**:
+  - When a task hits `max_task_wait_seconds` while its chat is off-screen, the bridge switches and captures if Gemini is idle (even recovering immediately if the `DONE` sentinel is already present), or defers partial capture until Gemini becomes idle.
+  - Added `late_capture_grace_seconds` (default `600`, valid `0–86400`) to automatically recover late-arriving `[[T3_BRIDGE_DONE:...]]` replies for `local` tasks once Gemini finishes.
+  - Added on-demand CLI `gemini-task-bridge task collect <taskId> [--allow-partial]` and scoped MCP `gemini_collect` backed by the `collect_task` daemon control-plane op, plus turn-bounded `extract_gemini_reply()` so earlier turns can be collected even after subsequent turns exist in the same chat.
+- **CLI `--scope` for `pair add` and `pair init`**: Manual bindings (`pair add --scope <scope>`) and CLI-created pairs (`pair init --scope <scope>`) can now assign `ownerScope` directly (preserving `pairUid` when updating an existing binding) so scoped MCP hosts such as `--scope antigravity` can access them immediately.
+
 ## 2.4.0
 
 - **Gemini.app Usage Limits capture (`quota`)**: Background daemon passively reads an already-open `Gemini.app` **Settings → Usage Limits** (`用量限额`) window every 15 s without activating or stealing focus, and supports on-demand control-plane refresh (`gemini-task-bridge quota --refresh --json`) under `.gemini_ui.lock` with foreground protection, idle gating, 30 s cooldown, and bilingual (ZH/EN) parsing into `.usage_quota.json`.

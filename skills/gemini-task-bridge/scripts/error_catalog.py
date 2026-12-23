@@ -47,11 +47,41 @@ CATALOG: dict[str, dict[str, tuple[str, str]]] = {
     "max_task_wait_exceeded": {
         "zh": (
             "任务超过等待上限，桥接已放弃等待（Gemini 可能还在生成）。",
-            "如有 partialMessage 就是已生成的部分。可把任务拆小，或在 gemini_send 里设置更大的 max_task_minutes 后重发。",
+            "如有 partialMessage 就是已生成的部分；桥接会在超时宽限期内继续关注该会话并在空闲时自动补收。也可运行 `gemini-task-bridge task collect <taskId>`（或 MCP `gemini_collect`）手动补收，或拆小任务 / 调大 max_task_minutes 后重发。",
         ),
         "en": (
             "The task exceeded its wait limit and the bridge stopped waiting (Gemini may still be generating).",
-            "partialMessage, when present, holds what Gemini wrote so far. Split the task, or resend with a larger max_task_minutes in gemini_send.",
+            "partialMessage, when present, holds what Gemini wrote so far; the bridge keeps watching during its late-capture grace window. You can also run `gemini-task-bridge task collect <taskId>` (or MCP `gemini_collect`), split the task, or resend with a larger max_task_minutes.",
+        ),
+    },
+    "task_still_in_flight": {
+        "zh": (
+            "任务仍在执行中，暂不能使用补收命令。",
+            "继续使用 `gemini_wait` 或 `gemini-task-bridge task wait <taskId>` 等待任务结束。",
+        ),
+        "en": (
+            "The task is still active in flight and cannot be collected yet.",
+            "Continue waiting with `gemini_wait` or `gemini-task-bridge task wait <taskId>`.",
+        ),
+    },
+    "reply_not_complete_yet": {
+        "zh": (
+            "对话中尚未检测到该任务的完成标记（Gemini 可能仍在生成或未输出结束标记）。",
+            "若要查看已输出的部分内容，可带上 `--allow-partial`（或 MCP `allow_partial: true`）重试，或稍后再次补收。",
+        ),
+        "en": (
+            "The task's completion sentinel has not appeared in the chat yet (Gemini may still be generating or omitted the done marker).",
+            "Retry with `--allow-partial` (or MCP `allow_partial: true`) to read partial output, or try collecting again later.",
+        ),
+    },
+    "reply_not_found_in_chat": {
+        "zh": (
+            "未在该 Gemini 对话中找到这条任务的回复正文。",
+            "打开 Gemini.app 确认对应对话是否仍在、是否已有输出；如已生成但缺少结束标记，可从界面复制或重发。",
+        ),
+        "en": (
+            "No reply text for this task was found in the paired Gemini chat.",
+            "Inspect the conversation in Gemini.app to verify whether Gemini produced output; if it finished without the done marker, copy it directly or resend.",
         ),
     },
     "screen_locked": {

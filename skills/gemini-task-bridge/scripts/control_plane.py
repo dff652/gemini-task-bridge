@@ -23,8 +23,8 @@ IN_FLIGHT_META_BYTES = 32
 MAX_RESULTS = 500
 RETENTION_SECONDS = 7 * 24 * 60 * 60
 PAIR_LIMIT = 10
-KINDS = ("list_chats", "create_pair", "generate_image", "refresh_usage_quota")
-UI_KINDS = ("create_pair", "generate_image", "refresh_usage_quota")  # switch Gemini's window; run only when it is idle
+KINDS = ("list_chats", "create_pair", "generate_image", "refresh_usage_quota", "collect_task")
+UI_KINDS = ("create_pair", "generate_image", "refresh_usage_quota", "collect_task")  # switch Gemini's window; run only when it is idle
 TERMINAL = ("ok", "failed", "unconfirmed")
 USAGE_QUOTA_FILENAME = ".usage_quota.json"
 USAGE_QUOTA_COOLDOWN_SECONDS = 30.0
@@ -128,11 +128,18 @@ def _validate_request(data: Any, rid: str, *, in_flight: bool = False) -> dict[s
     if source["via"] == "mcp":
         validate_scope(source["scope"])
     elif source["scope"] is not None:
-        raise tb.BridgeError("invalid_control_request")
+        validate_scope(source["scope"])
     if data["kind"] == "list_chats" and data["params"]:
         raise tb.BridgeError("invalid_control_request")
     if data["kind"] == "refresh_usage_quota":
         if set(data["params"]) - {"force"} or ("force" in data["params"] and type(data["params"]["force"]) is not bool):
+            raise tb.BridgeError("invalid_control_request")
+    if data["kind"] == "collect_task":
+        if set(data["params"]) - {"taskId", "allowPartial"} or "taskId" not in data["params"]:
+            raise tb.BridgeError("invalid_control_request")
+        if not isinstance(data["params"]["taskId"], str) or not tb.TASK_ID_RE.fullmatch(data["params"]["taskId"]):
+            raise tb.BridgeError("invalid_task_id")
+        if "allowPartial" in data["params"] and type(data["params"]["allowPartial"]) is not bool:
             raise tb.BridgeError("invalid_control_request")
     return data
 
@@ -253,6 +260,8 @@ def submit(
             raise tb.BridgeError("control_plane_unavailable")
         if kind == "generate_image" and not daemon_available(bridge, cfg, "chat_image"):
             raise tb.BridgeError("control_plane_unavailable:daemon_too_old_for_images")
+        if kind == "collect_task" and not daemon_available(bridge, cfg, "task_collect"):
+            raise tb.BridgeError("control_plane_unavailable:daemon_too_old_for_collect")
         try:
             encoded = tb.encode_json_bytes(request)
         except (UnicodeError, ValueError):
@@ -732,7 +741,7 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
                         tb.fsync_dir(path.parent)
                         continue
                     req = _read_request(root, path, rid, in_flight=True)
-                    if req["kind"] in ("list_chats", "refresh_usage_quota"):
+                    if req["kind"] in ("list_chats", "refresh_usage_quota", "collect_task"):
                         _rename(path, _path(root, "inbox", rid))
                         continue
                 except (tb.BridgeError, OSError) as exc:
@@ -794,6 +803,9 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
             elif req["kind"] == "refresh_usage_quota":
                 created = True
                 result = refresh_usage_quota_with_ax(bridge, cfg, req["params"], probes)
+            elif req["kind"] == "collect_task":
+                created = True
+                result = collect_task_with_ax(bridge, cfg, req["params"], probes)
             else:
                 result = list_chats_with_ax(bridge, probes)
         except tb.BridgeError as exc:
@@ -843,7 +855,10 @@ def run_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:
 
     kind = "create_pair" if args.pair_cmd == "init" else "list_chats"
     params: dict[str, Any] = {}
-    source = {"scope": None, "via": "cli"}
+    cli_scope = getattr(args, "scope", None) if kind == "create_pair" else None
+    if cli_scope is not None:
+        validate_scope(cli_scope)
+    source = {"scope": cli_scope, "via": "cli"}
     if kind == "create_pair":
         params = {
             "pairId": args.id, "label": args.label, "geminiTitle": args.gemini_title,
@@ -861,7 +876,7 @@ def run_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:
         raise tb.BridgeError("control_plane_unavailable")
     if not direct:
         try:
-            status = submit(bridge, cfg, kind, params, via="cli", idempotency_key=key)
+            status = submit(bridge, cfg, kind, params, via="cli", scope=cli_scope, idempotency_key=key)
         except tb.BridgeError as exc:
             if str(exc) != "control_plane_unavailable" or key is not None or no_wait:
                 raise
@@ -961,6 +976,132 @@ def refresh_usage_quota_with_ax(
     if not ok or parsed is None:
         raise tb.BridgeError(reason or "usage_quota_refresh_failed")
     return {**save_usage_quota(bridge, parsed), "cached": False}
+
+
+def collect_task_with_ax(
+    bridge: tb.Bridge,
+    cfg: dict[str, Any],
+    params: dict[str, Any],
+    probes: dict[str, Any],
+) -> dict[str, Any]:
+    """Re-harvest a late or missed reply for a terminated task from its Gemini conversation."""
+    tid = params.get("taskId")
+    if not isinstance(tid, str) or not tb.TASK_ID_RE.fullmatch(tid):
+        raise tb.BridgeError("invalid_task_id")
+    allow_partial = bool(params.get("allowPartial", False))
+
+    with tb.file_lock(bridge.root / ".ledger.lock"):
+        ld = bridge.ledger()
+        t_rec = ld["tasks"].get(tid)
+        d_rec = dict(ld["dispatches"].get(tid) or {}) if isinstance(ld["dispatches"].get(tid), dict) else None
+
+    if isinstance(t_rec, dict) and t_rec.get("status") == "sent":
+        payload = bridge.read_task_payload(tid)
+        return {**payload, "collected": True, "alreadySent": True, "hasSentinel": True}
+    if d_rec is None:
+        raise tb.BridgeError("task_not_found")
+    if d_rec.get("deliveryKind", "gemini_reply") != "gemini_reply":
+        raise tb.BridgeError("direct_t3_has_no_gemini_reply")
+    if d_rec.get("status") in tb.ACTIVE_DISPATCH_STATUSES:
+        raise tb.BridgeError("task_still_in_flight")
+    if not d_rec.get("geminiTitle"):
+        raise tb.BridgeError("task_missing_gemini_title")
+
+    _pid(bridge, probes)
+    if probes.get("geminiResponsive") is False:
+        raise tb.BridgeError("gemini_not_responding")
+
+    cap = bridge._poll_task_reply(tid, d_rec, probes, cfg, allow_switch=True)
+    if not cap["polled"]:
+        raise tb.BridgeError(cap["reason"] or "collect_poll_failed")
+
+    adapter_name = d_rec.get("adapter") or "t3"
+    if cap["has_sentinel"] and cap["text"]:
+        if adapter_name == "local":
+            pairs_data = bridge.pairs()
+            ok_cont, pair = bridge._verify_pair_continuity(d_rec.get("pairId") or "", d_rec, pairs_data)
+            if not ok_cont or pair is None:
+                raise tb.BridgeError("pair_rebound_or_removed")
+            bridge._finalize_late_recovered_reply(
+                tid, d_rec, pair, cap["text"], cfg, capture_channel="ax_capture_collect",
+            )
+            payload = bridge.read_task_payload(tid)
+            return {**payload, "collected": True, "lateRecovered": True, "hasSentinel": True}
+        # Preserve zero auto-retry to T3 CLI: return verified reply text without injecting into T3.
+        with bridge.ledger_tx(enforce_intake_cap=False) as ld:
+            cur = ld["dispatches"].get(tid)
+            if isinstance(cur, dict):
+                cur["partialMessage"] = cap["text"]
+                cur.pop("pendingPartialCapture", None)
+                cur["updatedAt"] = tb.now_iso()
+        return {
+            "taskId": tid,
+            "pairId": d_rec.get("pairId"),
+            "pairUid": d_rec.get("pairUid"),
+            "adapter": "t3",
+            "collected": True,
+            "archived": False,
+            "hasSentinel": True,
+            "message": cap["text"],
+        }
+
+    if cap["text"]:
+        with bridge.ledger_tx(enforce_intake_cap=False) as ld:
+            cur = ld["dispatches"].get(tid)
+            if isinstance(cur, dict) and cur.get("status") not in ("completed",):
+                if len(cap["text"]) >= len(cur.get("partialMessage") or ""):
+                    cur["partialMessage"] = cap["text"]
+                cur.pop("pendingPartialCapture", None)
+                cur["updatedAt"] = tb.now_iso()
+        if allow_partial:
+            return {
+                "taskId": tid,
+                "pairId": d_rec.get("pairId"),
+                "pairUid": d_rec.get("pairUid"),
+                "adapter": adapter_name,
+                "collected": False,
+                "partial": True,
+                "hasSentinel": False,
+                "busy": cap["busy"],
+                "partialMessage": cap["text"],
+            }
+        raise tb.BridgeError("reply_not_complete_yet")
+
+    raise tb.BridgeError("reply_not_complete_yet" if cap["busy"] else "reply_not_found_in_chat")
+
+
+def run_task_collect_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:
+    tid = args.task_id
+    if not isinstance(tid, str) or not tb.TASK_ID_RE.fullmatch(tid):
+        raise tb.BridgeError("invalid_task_id")
+    # Fast-path: already archived as sent -> return directly from disk without touching Gemini.
+    with tb.file_lock(bridge.root / ".ledger.lock"):
+        t_rec = bridge.ledger()["tasks"].get(tid)
+    if isinstance(t_rec, dict) and t_rec.get("status") == "sent":
+        payload = bridge.read_task_payload(tid)
+        print(json.dumps({**payload, "collected": True, "alreadySent": True, "hasSentinel": True}, ensure_ascii=False, indent=2))
+        return 0
+
+    params: dict[str, Any] = {"taskId": tid, "allowPartial": bool(getattr(args, "allow_partial", False))}
+    no_wait = bool(getattr(args, "no_wait", False))
+    direct = bool(getattr(args, "direct", False))
+    if direct and no_wait:
+        raise tb.BridgeError("control_plane_unavailable")
+    if not direct:
+        try:
+            status = submit(bridge, cfg, "collect_task", params, via="cli")
+        except tb.BridgeError as exc:
+            if not str(exc).startswith("control_plane_unavailable") or no_wait:
+                raise
+        else:
+            if not no_wait and not status["completed"]:
+                status = wait_for_request(bridge, status["requestId"], float(getattr(args, "wait", 60.0)))
+            return _cli_result(status, no_wait=no_wait, flatten=True)
+
+    probes = bridge.system_probes()
+    result = collect_task_with_ax(bridge, cfg, params, probes)
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+    return 0
 
 
 def run_quota_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:

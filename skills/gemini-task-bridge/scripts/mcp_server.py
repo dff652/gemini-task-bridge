@@ -197,6 +197,24 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gemini_collect",
+        "description": (
+            "Re-harvest a late or missed reply for a timed-out scoped taskId from its Gemini chat via the daemon. "
+            "When the DONE sentinel is present, archives the verified reply so gemini_read works too; set allow_partial=true "
+            "to inspect partial text if Gemini has not finished yet."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "minLength": 1},
+                "allow_partial": {"type": "boolean"},
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "gemini_list_chats",
         "description": "List Gemini chat titles through the daemon, with binding and scope visibility.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -267,6 +285,7 @@ ARG_ALIASES: dict[str, str] = {
     "requestId": "request_id",
     "outDir": "out_dir",
     "maxDrawSeconds": "max_draw_seconds",
+    "allowPartial": "allow_partial",
 }
 
 
@@ -635,6 +654,44 @@ class McpStdioServer:
         except tb.BridgeError as exc:
             return True, {"ok": False, "taskId": tid, "error": str(exc)}
 
+    def _tool_collect(self, args: dict[str, Any], cancel_event: threading.Event) -> tuple[bool, dict[str, Any]]:
+        tid = args["task_id"]
+        if not tb.TASK_ID_RE.fullmatch(tid):
+            return True, {"ok": False, "error": "invalid_task_id"}
+        ok_auth, deny_payload = self._authorize_or_error(tid)
+        if not ok_auth and deny_payload is not None:
+            return True, deny_payload
+
+        with tb.file_lock(self.bridge.root / ".ledger.lock"):
+            t_rec = self.bridge.ledger()["tasks"].get(tid)
+        if isinstance(t_rec, dict) and t_rec.get("status") == "sent":
+            try:
+                res = self.bridge.read_task_payload(tid)
+                return False, {**res, "collected": True, "alreadySent": True, "hasSentinel": True}
+            except tb.BridgeError as exc:
+                return True, {"ok": False, "taskId": tid, "error": str(exc)}
+
+        owner = self.scope.scope or "default"
+        params = {"taskId": tid, "allowPartial": bool(args.get("allow_partial", False))}
+        timeout = float(args.get("timeout_seconds", 60.0))
+        status = cp.submit(self.bridge, self.bridge.config(), "collect_task", params, via="mcp", scope=owner)
+        if not status["completed"]:
+            status = cp.wait_for_request(
+                self.bridge, status["requestId"], timeout,
+                lambda: cancel_event.is_set() or self.shutdown_event.is_set(),
+            )
+        ok_auth2, deny2 = self._authorize_or_error(tid)
+        if not ok_auth2 and deny2 is not None:
+            return True, deny2
+        out = {k: v for k, v in status.items() if k not in ("keyHash", "result")}
+        if not status["completed"]:
+            return False, out
+        if not status["ok"]:
+            return True, out
+        if status.get("kind") != "collect_task" or not isinstance(status.get("result"), dict):
+            raise tb.BridgeError("invalid_control_request")
+        return False, {**out, **status["result"]}
+
     def _tool_control(
         self, kind: str, args: dict[str, Any], cancel_event: threading.Event,
     ) -> tuple[bool, dict[str, Any]]:
@@ -743,6 +800,8 @@ class McpStdioServer:
                 return self._tool_wait(args, cancel_event)
             if tool_name == "gemini_read":
                 return self._tool_read(args)
+            if tool_name == "gemini_collect":
+                return self._tool_collect(args, cancel_event)
             return True, {"ok": False, "error": "unknown_tool"}
         except tb.BridgeError as exc:
             return True, {"ok": False, "error": str(exc)}
@@ -751,7 +810,7 @@ class McpStdioServer:
 
     def _is_blocking_tool(self, tool_name: str, args: dict[str, Any]) -> bool:
         if tool_name in ("gemini_wait", "gemini_pair_init", "gemini_list_chats",
-                         "gemini_image_generate", "gemini_image_wait"):
+                         "gemini_image_generate", "gemini_image_wait", "gemini_collect"):
             return True
         if tool_name == "gemini_send":
             if bool(args.get("wait", False)):

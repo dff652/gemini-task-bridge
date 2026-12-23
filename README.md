@@ -72,12 +72,16 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
 
 ---
 
-## Key Features (v2.4.0)
+## Key Features (v2.4.1)
 
-- **Gemini.app Usage Limits Capture (`quota`, new in 2.4.0)**:
+- **Gemini 1.159+ Rich Markdown/Table Capture, Late Reply Recovery & Strict FIFO Queue (new in 2.4.1)**:
+  - Reads rich Markdown/table replies exposed via `AXGroup.AXDescription` on `Gemini.app 1.159+` without duplicating child text or leaking updated footer chrome.
+  - Strictly dispatches `inbox/` in FIFO enqueue order (`createdAt` + monotonic `enqueueSeq`) even for same-second submissions.
+  - Captures off-screen partial replies once Gemini is idle, automatically recovers late `DONE` replies during `late_capture_grace_seconds` (default `600s`), and adds on-demand CLI `task collect <taskId>` / scoped MCP `gemini_collect` plus `--scope` for `pair add` and `pair init`.
+- **Gemini.app Usage Limits Capture (`quota`, 2.4.0+)**:
   - Passively snapshots `Gemini.app` **Settings → Usage limits** (`Current usage %`, `Weekly limit %`, reset times, and remaining AI credits) into `0o600` `.usage_quota.json` whenever the sheet is open—zero window switching or focus stealing.
   - Supports safe on-demand refresh via `gemini-task-bridge quota --refresh [--force] [--wait 25] [--json]` over the background control plane (30s cooldown; pauses automatically while `Gemini.app` is frontmost or tasks are in flight).
-- **Coder vs. Executor Split Best Practice (new in 2.4.0)**:
+- **Coder vs. Executor Split Best Practice (2.4.0+)**:
   - `SKILL.md` codifies delegating read/analyze/code-edit tasks to `Gemini.app` while keeping builds, test runs, shell commands, and `git` operations in the local AI host (Claude Code / Codex / Antigravity)—eliminating `needs_attention` confirmation cards and sandbox friction.
 - **Background Image Generation & Editing (Nano Banana, 2.3.0+)**:
   - `gemini_image_generate` / `gemini_image_wait` (plus CLI `image generate` / `image request`) drive Gemini's chat-mode "Create image" tool: attach up to 6 reference images for edits and character consistency, choose 1:1, 9:16, 3:4, 4:3 or 16:9, and get the original files (with C2PA Content Credentials) in the folder you name.

@@ -36,6 +36,9 @@ EXPECTED_CATALOG_CODES = (
     "conflicting_launchagent_for_root",
     "invalid_idempotency_key",
     "gemini_init_failed",
+    "task_still_in_flight",
+    "reply_not_complete_yet",
+    "reply_not_found_in_chat",
 )
 
 

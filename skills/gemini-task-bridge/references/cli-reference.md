@@ -107,6 +107,7 @@ gemini-task-bridge pair init \
   [--workspace <abs-dir>] \
   [--init-prompt <prompt>] \
   [--reply-mode auto|outbox|ax_capture] \
+  [--scope <mcp-scope>] \
   [--wait-sec 35.0] \
   [--direct] \
   [--idempotency-key <key>] \
@@ -125,6 +126,7 @@ gemini-task-bridge pair add \
   [--workspace <abs-dir>] \
   [--route gemini|t3] \
   [--reply-mode auto|outbox|ax_capture] \
+  [--scope <mcp-scope>] \
   [--force]
 
 gemini-task-bridge pair route <t3-pair-id> <t3|gemini>
@@ -161,9 +163,10 @@ gemini-task-bridge send \
   [--timeout 300] \
   [--json]
 
-gemini-task-bridge task status <taskId> [--json]
-gemini-task-bridge task wait   <taskId> [--timeout 300] [--return-on-attention] [--json]
-gemini-task-bridge task read   <taskId> [--json]
+gemini-task-bridge task status  <taskId> [--json]
+gemini-task-bridge task wait    <taskId> [--timeout 300] [--return-on-attention] [--json]
+gemini-task-bridge task read    <taskId> [--json]
+gemini-task-bridge task collect <taskId> [--allow-partial] [--wait 60] [--direct] [--no-wait] [--json]
 ```
 
 `--message -` is normalized to `--stdin`.
@@ -214,6 +217,7 @@ All CLI errors return structured JSON preserving the machine-readable `error` co
 | `send --wait` / `task wait` | Terminal success (`sent` with verified `message`, or `direct_t3`) | `wait_timeout` (still active in background) | Validation / gate / ACL / terminal failure (`failed`, `timed_out`, `unknown_timeout`, `not_found`) | `--return-on-attention` hit `needs_attention` |
 | `task status` | Status JSON returned (including structured `not_found`) | — | Invalid `taskId` or unreadable ledger | — |
 | `task read` | Verified `message` + `receipt` returned | — | Not completed / `direct_t3_has_no_gemini_reply` / `historical_payload_unavailable` / `archived_payload_corrupted` | — |
+| `task collect` | Re-harvested verified reply (or partial with `--allow-partial`) returned | — | Still in flight (`task_still_in_flight`) / `reply_not_complete_yet` / `reply_not_found_in_chat` / control plane unavailable | Control request still pending after `--wait` |
 | `quota` | Snapshot returned (cached or refreshed) | — | Control plane unavailable / refresh failed | `--refresh` still pending after `--wait` |
 | `service install` | Installed & bootstrapped | — | `conflicting_launchagent_for_root` or launchctl/config error | — |
 | `run` | Clean stop | — | Setup/config error | Daemon `.process.lock` already held |
@@ -234,6 +238,7 @@ All CLI errors return structured JSON preserving the machine-readable `error` co
   "notifications": true,
   "ax_capture_grace_seconds": 6.0,
   "max_task_wait_seconds": 1800,
+  "late_capture_grace_seconds": 600,
   "max_parallel_tasks": 1,
   "max_message_bytes": 32768,
   "max_message_lines": 400,
@@ -243,7 +248,8 @@ All CLI errors return structured JSON preserving the machine-readable `error` co
 ```
 
 - `max_task_wait_seconds`: default time limit per task. A single task can override it with `send --max-task-minutes N` or MCP `max_task_minutes` (1–1440).
-- `max_parallel_tasks` (2.2.2+, 1–10, default 1): how many tasks may be in Gemini at once across all pairs. Keep 1: switching chats while another chat is generating froze Gemini.app 1.147.
+- `late_capture_grace_seconds` (2.4.1+, 0–86400, default `600`): how long the daemon keeps monitoring a timed-out `local` task after timeout to auto-recover a late `[[T3_BRIDGE_DONE:...]]` reply once Gemini finishes and is idle (`0` disables automatic late monitoring; `task collect` / `gemini_collect` remains available anytime).
+- `max_parallel_tasks` (2.2.2+, 1–10, default `1`): how many tasks may be in Gemini at once across all pairs. Default `1` is safest for shared files and zero background switching; `2–4` is supported for non-overlapping tracks alongside `in_progress_card_probe_seconds` (which throttles background chat switches to at most 1 per scan cycle to avoid SwiftUI freezes seen on older Gemini.app 1.147).
 - `in_progress_card_probe_seconds` (0–300, default 20.0): when multiple tasks are `in_flight` concurrently (`max_parallel_tasks > 1`), how often to switch into a non-active `in_progress` chat to check for hidden in-window confirmation cards (at most one background chat switch per scan cycle). Sidebar badges (`needs_attention` or completion) are still checked every `poll_interval_seconds` without switching chats. Set `0` to probe every scan.
 
 ### `pairs.json` (v2, with optional v2.2 provenance fields)

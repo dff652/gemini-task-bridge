@@ -2148,6 +2148,10 @@ class BridgePhase1Tests(unittest.TestCase):
 
             self.bridge.submit_task(pair_id="loc_clean", message="Queued timeout", task_id="q-wait-1")
             self.assertEqual(tb.cmd_task(self.bridge, argparse.Namespace(task_cmd="wait", task_id="q-wait-1", timeout=0.5, return_on_attention=True)), 1)
+            # Clear the synthetic wait-timeout task so strict FIFO dispatches obx-card-1 next.
+            (self.root / "inbox/q-wait-1.task.json").unlink()
+            with self.bridge.ledger_tx() as ld:
+                ld["dispatches"]["q-wait-1"]["status"] = "failed"
 
             with self.bridge.ledger_tx() as ld:
                 ld["dispatches"]["fail-wait-2"] = {"status": "failed", "pairId": "loc_clean", "adapter": "local", "reason": "boom"}
@@ -3307,6 +3311,223 @@ class BridgePhase1Tests(unittest.TestCase):
             self.assertTrue(done1["ok"] and done3["ok"])
             self.assertEqual(done1["result"]["currentUsagePct"], 42)
             self.assertEqual(done3["result"]["currentUsagePct"], 42)
+
+    def test_v241_poll_conversation_extracts_rich_markdown_axgroup_and_skips_chrome(self) -> None:
+        # Simulate Gemini 1.159+ AX tree: rich Markdown/table reply lives in AXGroup.AXDescription
+        # with read-only AXTextArea children and a footer disclaimer AXGroup.
+        nodes: dict[int, dict[str, object]] = {
+            1: {"AXRole": "AXWindow", "AXTitle": "Gemini - Rich Review", "children": [2]},
+            2: {"AXRole": "AXGroup", "AXSubrole": "AXHostingView", "children": [3, 4, 8]},
+            3: {
+                "AXRole": "AXHeading",
+                "AXIdentifier": "userMessage.expandButton-userMessage.expandButton",
+                "AXDescription": "[[T3_BRIDGE_START:t-rich-1]]\n--- TASK ---\nProduce a table",
+                "children": [],
+            },
+            4: {
+                "AXRole": "AXGroup",
+                "AXSubrole": "",
+                "AXDescription": "## 1. Summary\n| A | B |\n|---|---|\n| 1 | 2 |\n[[T3_BRIDGE_DONE:t-rich-1]]\n",
+                "children": [5, 6, 7],
+            },
+            5: {"AXRole": "AXTextArea", "AXValue": "1. Summary\nA\nB\n1\n2", "children": []},
+            6: {"AXRole": "AXStaticText", "AXValue": "## 1. Summary", "children": []},
+            7: {"AXRole": "AXButton", "AXIdentifier": "copy-button", "AXDescription": "复制表格", "children": []},
+            8: {
+                "AXRole": "AXGroup",
+                "AXSubrole": "",
+                "AXDescription": "Gemini 是一款 AI 工具，其回答未必正确无误。",
+                "AXValue": "Gemini 是一款 AI 工具，其回答未必正确无误。",
+                "children": [],
+            },
+        }
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=99)
+        bx._find_main_window = mock.Mock(return_value=1)
+        bx._is_stop_element = mock.Mock(return_value=False)
+        bx._get_str = mock.Mock(side_effect=lambda el, attr: str(nodes[el].get(attr, "")))
+
+        def fake_walk(root_el, visitor, *, skip_outline=True, max_depth=None, max_nodes=None, on_exit=None):
+            def rec(el):
+                role = str(nodes[el].get("AXRole", ""))
+                if skip_outline and role == "AXOutline":
+                    return False
+                if visitor(el, role):
+                    if on_exit is not None:
+                        on_exit(el, role)
+                    return True
+                try:
+                    for ch in nodes[el].get("children", []):
+                        if rec(ch):
+                            return True
+                    return False
+                finally:
+                    if on_exit is not None:
+                        on_exit(el, role)
+            rec(root_el)
+
+        bx._walk = fake_walk
+        poll = bx.poll_conversation(12345)
+        self.assertEqual(poll["window_title"], "Rich Review")
+        self.assertFalse(poll["busy"])
+        self.assertTrue(poll["has_copy_button"])
+        self.assertEqual(len(poll["chunks"]), 2)
+        self.assertNotIn("Gemini 是一款 AI 工具", poll["text"])
+        has_sent, reply = tb.extract_gemini_reply(
+            poll_text=poll["text"], task_id="t-rich-1", current_chunks=poll["chunks"],
+        )
+        self.assertTrue(has_sent)
+        self.assertEqual(reply, "## 1. Summary\n| A | B |\n|---|---|\n| 1 | 2 |")
+
+    def test_v241_extract_gemini_reply_earlier_turn_isolated_from_later_turns(self) -> None:
+        chunks = [
+            "READY (Session)",
+            "[[T3_BRIDGE_START:t-old]]\n[Bridge->Gemini Auto-Dispatch] taskId=t-old\n--- TASK ---\nOld question",
+            "## Old Answer\n| col |\n[[T3_BRIDGE_DONE:t-old]]",
+            "[[T3_BRIDGE_START:t-new]]\n[Bridge->Gemini Auto-Dispatch] taskId=t-new\n--- TASK ---\nNew question",
+            "### New Answer\n[[T3_BRIDGE_DONE:t-new]]",
+        ]
+        has_old, text_old = tb.extract_gemini_reply("", "t-old", current_chunks=chunks)
+        self.assertTrue(has_old)
+        self.assertEqual(text_old, "## Old Answer\n| col |")
+
+        has_new, text_new = tb.extract_gemini_reply("", "t-new", current_chunks=chunks)
+        self.assertTrue(has_new)
+        self.assertEqual(text_new, "### New Answer")
+
+        # Partial extraction for earlier turn without DONE sentinel must not leak later turn
+        chunks_partial = list(chunks)
+        chunks_partial[2] = "## Partial Old Answer"
+        has_part, text_part = tb.extract_gemini_reply("", "t-old", current_chunks=chunks_partial)
+        self.assertFalse(has_part)
+        self.assertEqual(text_part, "## Partial Old Answer")
+
+    def test_v241_inbox_dispatches_strict_fifo_when_second_task_id_sorts_earlier(self) -> None:
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            tb.cmd_pair(
+                self.bridge,
+                argparse.Namespace(
+                    pair_cmd="add", id="fifo_pair", adapter="local", t3_thread=None,
+                    gemini_title="Gem-FIFO", reply_to=None, label=None, workspace=None,
+                    route="gemini", reply_mode="auto", force=False,
+                ),
+            )
+        self.ax.add_conv("Gem-FIFO")
+        # Enqueue A ("...fcec9f") BEFORE B ("...5bcb7e"), even with identical createdAt ms
+        fixed_ts = "2026-12-23T05:05:17.830+00:00"
+        with mock.patch.object(tb, "now_iso", return_value=fixed_ts):
+            self.bridge.submit_task(pair_id="fifo_pair", message="Task A first", task_id="20261223-130517-fcec9f")
+            self.bridge.submit_task(pair_id="fifo_pair", message="Task B second", task_id="20261223-130517-5bcb7e")
+        self.bridge.scan(recover=False)
+        self.assertEqual(self.bridge.get_task_status("20261223-130517-fcec9f")["status"], "in_flight")
+        self.assertEqual(self.bridge.get_task_status("20261223-130517-5bcb7e")["status"], "queued")
+
+    def test_v241_pair_add_supports_scope_and_enforces_quota(self) -> None:
+        # Invalid scope fails closed
+        with self.assertRaises(tb.BridgeError) as cm_bad:
+            tb.cmd_pair(
+                self.bridge,
+                argparse.Namespace(
+                    pair_cmd="add", id="bad_sc", adapter="local", t3_thread=None,
+                    gemini_title="Gem-BadScope", reply_to=None, label=None, workspace=None,
+                    route="gemini", reply_mode="auto", scope="Bad Scope!", force=False,
+                ),
+            )
+        self.assertEqual(str(cm_bad.exception), "invalid_mcp_scope")
+
+        # Add unscoped pair, then attach --scope antigravity preserving pairUid
+        with mock.patch("sys.stdout", new=io.StringIO()) as out1:
+            tb.cmd_pair(
+                self.bridge,
+                argparse.Namespace(
+                    pair_cmd="add", id="scoped_p1", adapter="local", t3_thread=None,
+                    gemini_title="Gem-Scoped-1", reply_to=None, label=None, workspace=None,
+                    route="gemini", reply_mode="auto", scope=None, force=False,
+                ),
+            )
+        uid1 = json.loads(out1.getvalue())["pair"]["pairUid"]
+        with mock.patch("sys.stdout", new=io.StringIO()) as out2:
+            tb.cmd_pair(
+                self.bridge,
+                argparse.Namespace(
+                    pair_cmd="add", id="scoped_p1", adapter="local", t3_thread=None,
+                    gemini_title="Gem-Scoped-1", reply_to=None, label="Updated", workspace=None,
+                    route="gemini", reply_mode="auto", scope="antigravity", force=False,
+                ),
+            )
+        p_after = json.loads(out2.getvalue())["pair"]
+        self.assertEqual(p_after["pairUid"], uid1)
+        self.assertEqual(p_after["ownerScope"], "antigravity")
+        self.assertEqual(p_after["createdVia"], "cli")
+
+    def test_v241_timeout_offscreen_partial_deferred_capture_and_late_auto_recovery(self) -> None:
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            tb.cmd_pair(
+                self.bridge,
+                argparse.Namespace(
+                    pair_cmd="add", id="late_p1", adapter="local", t3_thread=None,
+                    gemini_title="Gem-Late-1", reply_to=None, label=None, workspace=None,
+                    route="gemini", reply_mode="auto", scope="antigravity", force=False,
+                ),
+            )
+        self.ax.add_conv("Gem-Late-1")
+        self.ax.add_conv("Other-Chat")
+
+        # Case 1: Chat is off-screen when timeout hits, Gemini is frontmost -> deferred partial capture,
+        # then once Gemini leaves foreground, partial is captured, and when DONE arrives within grace -> auto-recovered!
+        self.bridge.submit_task(pair_id="late_p1", message="Deep review", task_id="late-t1", max_wait_seconds=60)
+        self.bridge.scan(recover=False)
+        self.ax.current_title = "Other-Chat"
+        self.ax.frontmost = True
+        self.ax.conversations["Gem-Late-1"]["busy"] = True
+        self.ax.conversations["Gem-Late-1"]["chunks"].append("Halfway draft text")
+        with self.bridge.ledger_tx() as ld:
+            ld["dispatches"]["late-t1"]["dispatchedMono"] = time.monotonic() - 65.0
+        self.bridge.scan(recover=False)
+        st_to = self.bridge.get_task_status("late-t1")
+        self.assertEqual(st_to["status"], "timed_out")
+        self.assertNotIn("partialMessage", st_to)
+
+        # User leaves Gemini -> daemon switches to Gem-Late-1 and captures deferred partial reply
+        self.ax.frontmost = False
+        self.bridge.scan(recover=False)
+        st_part = self.bridge.get_task_status("late-t1")
+        self.assertEqual(st_part["status"], "timed_out")
+        self.assertEqual(st_part.get("partialMessage"), "Halfway draft text")
+
+        # Gemini finishes writing the complete reply with DONE sentinel within late_capture_grace_seconds
+        self.ax.conversations["Gem-Late-1"]["busy"] = False
+        self.ax.conversations["Gem-Late-1"]["chunks"].append("Final complete report\n[[T3_BRIDGE_DONE:late-t1]]")
+        self.bridge.scan(recover=False)
+        self.assertEqual(self.bridge.get_task_status("late-t1")["status"], "sent")
+        payload = self.bridge.read_task_payload("late-t1")
+        self.assertIn("Final complete report", payload["message"])
+        self.assertEqual(payload["receipt"]["captureChannel"], "ax_capture_late_sentinel")
+
+        # Case 2: Chat is off-screen when timeout hits, Gemini is idle -> switches immediately and captures DONE directly!
+        self.bridge.submit_task(pair_id="late_p1", message="Second task", task_id="late-t2", max_wait_seconds=60)
+        self.bridge.scan(recover=False)
+        self.ax.current_title = "Other-Chat"
+        self.ax.conversations["Gem-Late-1"]["busy"] = False
+        self.ax.conversations["Gem-Late-1"]["chunks"].append("Completed right at timeout\n[[T3_BRIDGE_DONE:late-t2]]")
+        with self.bridge.ledger_tx() as ld:
+            ld["dispatches"]["late-t2"]["dispatchedMono"] = time.monotonic() - 65.0
+        self.bridge.scan(recover=False)
+        self.assertEqual(self.bridge.get_task_status("late-t2")["status"], "sent")
+        self.assertEqual(self.bridge.read_task_payload("late-t2")["message"], "Completed right at timeout")
+
+        # Case 3: late_capture_grace_seconds config validation
+        cfg = self.bridge.config()
+        cfg["late_capture_grace_seconds"] = 0
+        self.bridge.save_config(cfg)
+        self.assertEqual(self.bridge.config()["late_capture_grace_seconds"], 0)
+        for bad in (-1, 90000, True, "600"):
+            cfg["late_capture_grace_seconds"] = bad
+            self.bridge.save_config(cfg)
+            with self.assertRaises(tb.BridgeError) as cm:
+                self.bridge.config()
+            self.assertEqual(str(cm.exception), "invalid_late_capture_grace")
 
 
 if __name__ == "__main__":

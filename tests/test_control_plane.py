@@ -762,6 +762,77 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(again["files"], payload["files"])
         self.assertEqual(list(downloads.iterdir()), [])
 
+    def test_v241_cli_pair_init_supports_scope(self):
+        with mock.patch.object(cp, "wait_for_request", wraps=self._daemon_wait):
+            rc, out = self._init("--scope", "antigravity", "--idempotency-key", "cli-scoped")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["pair"]["ownerScope"], "antigravity")
+        self.assertEqual(out["pair"]["createdVia"], "cli")
+        with self.assertRaisesRegex(tb.BridgeError, "^invalid_mcp_scope$"):
+            self._init("--scope", "BAD SCOPE")
+
+    def test_v241_task_collect_cli_and_mcp_scope_isolation(self):
+        self._seed_pair("mine", scope="antigravity")
+        self._seed_pair("other", scope="codex")
+        cfg = self.daemon.config()
+        cfg["late_capture_grace_seconds"] = 0  # disable auto-recovery to test explicit collect
+        self.daemon.save_config(cfg)
+
+        # Submit and time out a local task, then dispatch a second task after it
+        self.daemon.submit_task(pair_id="mine", message="First review", task_id="collect-old-1", max_wait_seconds=60)
+        self.daemon.scan()
+        self.ax.conversations["Title mine"]["busy"] = True
+        with self.daemon.ledger_tx() as ld:
+            ld["dispatches"]["collect-old-1"]["dispatchedMono"] = time.monotonic() - 70.0
+        self.daemon.scan()
+        self.assertEqual(self.daemon.get_task_status("collect-old-1")["status"], "timed_out")
+
+        # Incomplete reply without --allow-partial fails with reply_not_complete_yet, succeeds with allow_partial=True
+        self.ax.conversations["Title mine"]["chunks"].append("Draft section 1")
+        self.ax.conversations["Title mine"]["busy"] = False
+        server_ag = self._server("antigravity")
+        server_codex = self._server("codex")
+        # Out-of-scope MCP collect MUST fail closed
+        is_err_scope, out_scope = self._call(server_codex, "gemini_collect", task_id="collect-old-1", timeout_seconds=5)
+        self.assertTrue(is_err_scope)
+        self.assertEqual(out_scope["error"], "task_not_accessible_in_scope")
+
+        with mock.patch.object(cp, "wait_for_request", wraps=self._daemon_wait):
+            is_err_inc, out_inc = self._call(server_ag, "gemini_collect", task_id="collect-old-1", timeout_seconds=5)
+            self.assertTrue(is_err_inc)
+            self.assertEqual(out_inc["error"], "reply_not_complete_yet")
+            is_err_part, out_part = self._call(
+                server_ag, "gemini_collect", task_id="collect-old-1", allow_partial=True, timeout_seconds=5,
+            )
+            self.assertFalse(is_err_part, out_part)
+            self.assertTrue(out_part["partial"])
+            self.assertEqual(out_part["partialMessage"], "Draft section 1")
+
+        # Now DONE arrives for collect-old-1 AND a newer turn is also appended after it
+        self.ax.conversations["Title mine"]["chunks"].append("Final verdict\n[[T3_BRIDGE_DONE:collect-old-1]]")
+        self.ax.conversations["Title mine"]["chunks"].append("[[T3_BRIDGE_START:collect-new-2]]\n--- TASK ---\nNext Q")
+        self.ax.conversations["Title mine"]["chunks"].append("Next reply\n[[T3_BRIDGE_DONE:collect-new-2]]")
+
+        # Collect via CLI -> archives cleanly and makes gemini_read work
+        ns = tb.build_parser().parse_args(["task", "collect", "collect-old-1", "--json"])
+        with mock.patch.object(cp, "wait_for_request", wraps=self._daemon_wait), \
+                mock.patch("sys.stdout", new=io.StringIO()) as out_cli:
+            rc = tb.cmd_task(self.client, ns)
+        self.assertEqual(rc, 0)
+        collected = json.loads(out_cli.getvalue())
+        self.assertTrue(collected["collected"])
+        self.assertTrue(collected["hasSentinel"])
+        self.assertIn("Final verdict", collected["message"])
+        self.assertNotIn("Next reply", collected["message"])
+
+        # Subsequent gemini_read and gemini_collect both return archived reply immediately
+        is_err_read, read_out = self._call(server_ag, "gemini_read", task_id="collect-old-1")
+        self.assertFalse(is_err_read, read_out)
+        self.assertIn("Final verdict", read_out["message"])
+        is_err_again, again_out = self._call(server_ag, "gemini_collect", task_id="collect-old-1")
+        self.assertFalse(is_err_again, again_out)
+        self.assertTrue(again_out["alreadySent"])
+
 
 if __name__ == "__main__":
     unittest.main()

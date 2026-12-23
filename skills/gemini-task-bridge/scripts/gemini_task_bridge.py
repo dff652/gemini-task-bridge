@@ -38,8 +38,8 @@ if str(SCRIPT.parent) not in sys.path:
 import bridge_ax  # noqa: E402
 import error_catalog  # noqa: E402
 
-BRIDGE_VERSION = "2.4.0"
-BRIDGE_CAPABILITIES = ("local_adapter", "task_reservations", "sent_payload_store", "daemon_control_plane", "chat_image", "usage_quota")
+BRIDGE_VERSION = "2.4.1"
+BRIDGE_CAPABILITIES = ("local_adapter", "task_reservations", "sent_payload_store", "daemon_control_plane", "chat_image", "usage_quota", "task_collect")
 
 LEDGER_HARD_MAX_BYTES = 32 * 1024 * 1024
 LEDGER_INTAKE_MAX_BYTES = 28 * 1024 * 1024
@@ -168,7 +168,17 @@ _UI_NOISE_EXACT = frozenset({
     "隐藏思路",
     "Copy",
     "拷贝",
+    "复制回答",
+    "复制表格",
     "Copy response",
+    "Copy table",
+    "重新生成",
+    "Regenerate",
+    "答得好",
+    "答得不好",
+    "更多操作",
+    "More options",
+    "More actions",
     "Export to Docs",
     "Send feedback",
     "Good response",
@@ -479,6 +489,7 @@ def default_config() -> dict[str, Any]:
         "notifications": True,
         "ax_capture_grace_seconds": 6.0,
         "max_task_wait_seconds": 1800,
+        "late_capture_grace_seconds": 600,
         "max_parallel_tasks": 1,
         "max_message_bytes": 32768,
         "max_message_lines": 400,
@@ -573,8 +584,28 @@ def extract_gemini_reply(
                 last_start_idx = idx
         cut_idx = (last_start_idx + 1) if last_start_idx != -1 else 0
 
-        # 2. Always enforce a floor past any OTHER turn's DONE sentinel (defense-in-depth)
-        for idx, ch in enumerate(chunks):
+        # 1b. Bound the upper end of this task's turn so collecting an earlier turn
+        #     never leaks subsequent turns or gets wiped out by later turns' DONE sentinels.
+        end_idx = len(chunks)
+        done_idx = next((i for i in range(cut_idx, len(chunks)) if done_marker in chunks[i]), -1)
+        if done_idx != -1:
+            end_idx = done_idx + 1
+        elif last_start_idx != -1 and (
+            "--- TASK ---" in chunks[last_start_idx]
+            or "[Bridge->Gemini" in chunks[last_start_idx]
+            or "[T3->Gemini" in chunks[last_start_idx]
+        ):
+            for idx in range(cut_idx, len(chunks)):
+                ch = chunks[idx]
+                if SENTINEL_START_PREFIX in ch and start_marker not in ch and (
+                    "--- TASK ---" in ch or "[Bridge->Gemini" in ch or "[T3->Gemini" in ch
+                ):
+                    end_idx = idx
+                    break
+
+        # 2. Always enforce a floor past any OTHER turn's DONE sentinel before end_idx (defense-in-depth)
+        for idx in range(end_idx):
+            ch = chunks[idx]
             for m in re.finditer(r"\[\[T3_BRIDGE_DONE:[^\]]+\]\]", ch):
                 if m.group(0) != done_marker:
                     cut_idx = max(cut_idx, idx + 1)
@@ -589,16 +620,16 @@ def extract_gemini_reply(
         if base and not baseline_already_passed:
             if last_start_idx == -1:
                 common = 0
-                limit = min(len(base), len(chunks))
+                limit = min(len(base), end_idx)
                 while common < limit and chunks[common] == base[common]:
                     common += 1
                 cut_idx = max(cut_idx, common)
-            done_idx = next((i for i, c in enumerate(chunks) if done_marker in c), len(chunks))
+            done_floor = done_idx if done_idx != -1 else end_idx
             best_after = cut_idx
             for b_start in range(len(base)):
                 tail = base[b_start:]
                 tlen = len(tail)
-                max_pos = min(done_idx, len(chunks)) - tlen
+                max_pos = min(done_floor, end_idx) - tlen
                 for pos in range(cut_idx, max_pos + 1):
                     if chunks[pos : pos + tlen] == tail:
                         best_after = max(best_after, pos + tlen)
@@ -607,7 +638,7 @@ def extract_gemini_reply(
                     break
             cut_idx = best_after
 
-        candidate_chunks = chunks[cut_idx:]
+        candidate_chunks = chunks[cut_idx:end_idx]
         raw_reply = "\n".join(candidate_chunks)
     else:
         raw_reply = poll_text or ""
@@ -621,6 +652,13 @@ def extract_gemini_reply(
             raw_reply = after
         elif baseline_text and raw_reply.startswith(baseline_text):
             raw_reply = raw_reply[len(baseline_text) :]
+        done_pos = raw_reply.find(done_marker)
+        if done_pos != -1:
+            raw_reply = raw_reply[: done_pos + len(done_marker)]
+        else:
+            next_start = raw_reply.find(SENTINEL_START_PREFIX)
+            if next_start != -1 and start_marker not in raw_reply[next_start : next_start + len(start_marker) + 16]:
+                raw_reply = raw_reply[:next_start]
 
     has_sentinel = done_marker in raw_reply
 
@@ -949,6 +987,8 @@ class Bridge:
         self._locked_notified = False
         self._dispatch_cooldown: dict[str, tuple[float, int, str]] = {}
         self._in_progress_card_probe_mono: dict[str, float] = {}
+        self._late_probe_mono: dict[str, float] = {}
+        self._late_seen_busy: set[str] = set()
         self._unresponsive_since: float | None = None
         self._unresponsive_notified = False
 
@@ -1083,6 +1123,10 @@ class Bridge:
         max_wait = c.get("max_task_wait_seconds", 1800)
         if isinstance(max_wait, bool) or not isinstance(max_wait, int) or not 10 <= max_wait <= 86400:
             raise BridgeError("invalid_max_task_wait")
+        late_grace = c.get("late_capture_grace_seconds", 600)
+        if isinstance(late_grace, bool) or not isinstance(late_grace, int) or not 0 <= late_grace <= 86400:
+            raise BridgeError("invalid_late_capture_grace")
+        c["late_capture_grace_seconds"] = late_grace
         max_par = c.get("max_parallel_tasks", 1)
         if isinstance(max_par, bool) or not isinstance(max_par, int) or not 1 <= max_par <= 10:
             raise BridgeError("invalid_max_parallel_tasks")
@@ -2555,35 +2599,306 @@ class Bridge:
                     }
                     self.log("legacy_in_flight_hydrated", tid, pairId=pid_name)
 
-    def _capture_partial_reply(self, tid: str, d_rec: dict[str, Any], probes: dict[str, Any], cfg: dict[str, Any]) -> str | None:
-        """Best effort: read what Gemini has written so far, only if the task's chat is already on screen."""
+    def _poll_task_reply(
+        self,
+        tid: str,
+        d_rec: dict[str, Any],
+        probes: dict[str, Any],
+        cfg: dict[str, Any],
+        *,
+        allow_switch: bool = False,
+    ) -> dict[str, Any]:
+        """Poll Gemini for a task's reply; switches to its chat only when allow_switch=True and Gemini is in the background."""
+        empty: dict[str, Any] = {
+            "polled": False,
+            "has_sentinel": False,
+            "text": None,
+            "busy": False,
+            "stopped": False,
+            "reason": None,
+        }
         if not probes.get("axTrusted") or not probes.get("geminiRunning") or probes.get("screenLocked"):
-            return None
+            empty["reason"] = "ax_or_gemini_unavailable"
+            return empty
         if probes.get("geminiResponsive") is False:
-            return None
+            empty["reason"] = "gemini_not_responding"
+            return empty
         drv = self.ax()
         pid = probes.get("geminiPid")
         gem_title = d_rec.get("geminiTitle")
         if drv is None or not pid or not gem_title:
-            return None
+            empty["reason"] = "missing_driver_or_title"
+            return empty
         try:
             with file_lock(self.root / ".gemini_ui.lock"):
-                if drv.get_window_title(pid) != gem_title:
-                    return None
+                cur_title = drv.get_window_title(pid)
+                if cur_title != gem_title:
+                    if not allow_switch:
+                        empty["reason"] = "chat_not_open"
+                        return empty
+                    if drv.is_frontmost(pid):
+                        empty["reason"] = "gemini_in_use"
+                        return empty
+                    ok_open, open_reason = drv.open_conversation(pid, gem_title)
+                    if not ok_open:
+                        empty["reason"] = open_reason or "conversation_open_failed"
+                        return empty
+                    if open_reason != "already_open" and UI_SETTLE_SECONDS > 0:
+                        time.sleep(UI_SETTLE_SECONDS)
                 poll = drv.poll_conversation(pid)
         except Exception:
-            return None
+            empty["reason"] = "poll_exception"
+            return empty
         if poll.get("window_title") != gem_title:
-            return None
-        _, text = extract_gemini_reply(
-            poll_text=str(poll.get("text") or ""),
+            empty["reason"] = "title_verification_failed"
+            return empty
+        poll_text_str = str(poll.get("text") or "")
+        poll_chunks = poll.get("chunks")
+        reply_flags: dict[str, Any] = {}
+        has_sentinel, text = extract_gemini_reply(
+            poll_text=poll_text_str,
             task_id=tid,
             baseline_chunks=d_rec.get("baselineChunks"),
-            current_chunks=poll.get("chunks"),
+            current_chunks=poll_chunks,
             max_bytes=max(1024, cfg["max_message_bytes"] - 512),
             max_lines=max(20, cfg["max_message_lines"] - 15),
+            flags=reply_flags,
         )
-        return text or None
+        # When baselineChunks were pruned or absent, require a task-specific START or DONE marker
+        # so we never attribute an unrelated turn to this task.
+        if not d_rec.get("baselineChunks"):
+            start_marker = f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}"
+            done_marker = f"{SENTINEL_DONE_PREFIX}{tid}{SENTINEL_SUFFIX}"
+            chunk_strs = [c for c in (poll_chunks or []) if isinstance(c, str)]
+            has_marker = (
+                start_marker in poll_text_str
+                or done_marker in poll_text_str
+                or any(start_marker in c or done_marker in c for c in chunk_strs)
+            )
+            if not has_marker:
+                text = ""
+                has_sentinel = False
+        return {
+            "polled": True,
+            "has_sentinel": has_sentinel,
+            "text": text or None,
+            "busy": bool(poll.get("busy")),
+            "stopped": bool(reply_flags.get("stopped")),
+            "reason": None,
+        }
+
+    def _capture_partial_reply(
+        self,
+        tid: str,
+        d_rec: dict[str, Any],
+        probes: dict[str, Any],
+        cfg: dict[str, Any],
+        *,
+        allow_switch: bool = False,
+    ) -> str | None:
+        """Best effort: read what Gemini has written so far (switching only when allowed and safe)."""
+        res = self._poll_task_reply(tid, d_rec, probes, cfg, allow_switch=allow_switch)
+        return res["text"] if res["polled"] else None
+
+    def _finalize_late_recovered_reply(
+        self,
+        tid: str,
+        d_rec: dict[str, Any],
+        pair: dict[str, Any],
+        reply_text: str,
+        cfg: dict[str, Any],
+        *,
+        capture_channel: str = "ax_capture_late_sentinel",
+    ) -> None:
+        pid_name = d_rec["pairId"]
+        msg = _clip_to_limits(reply_text, cfg["max_message_bytes"], cfg["max_message_lines"])
+        meta = {
+            "taskId": tid,
+            "adapter": "local",
+            "resolvedThreadId": None,
+            "roleLabel": str(pair.get("label") or pid_name)[:80],
+            "pairId": pid_name,
+            "pairUid": d_rec.get("pairUid"),
+            "targetTag": pid_name,
+            "unregisteredReceipt": False,
+        }
+        self._finalize_outbox_delivery(
+            task_id=tid,
+            raw_data={
+                "taskId": tid,
+                "pairId": pid_name,
+                "captureChannel": capture_channel,
+                "message": msg,
+            },
+            meta=meta,
+            delivery_res={"durationMs": 0.0, "t3": None},
+            sending_path=None,
+        )
+        with self.ledger_tx(enforce_intake_cap=False) as ld:
+            if tid in ld["dispatches"]:
+                ld["dispatches"][tid]["lateRecovered"] = True
+                ld["dispatches"][tid].pop("pendingPartialCapture", None)
+                ld["dispatches"][tid].pop("lateMonitorUntilMono", None)
+                ld["dispatches"][tid].pop("timedOutMono", None)
+            if tid in ld["tasks"]:
+                ld["tasks"][tid]["lateRecovered"] = True
+        self.log("late_reply_recovered", tid, capture_channel, pairId=pid_name)
+
+    def process_timed_out_followups(self, cfg: dict[str, Any], probes: dict[str, Any]) -> None:
+        """Capture deferred partial replies and late-arriving DONE replies for recently timed-out tasks when Gemini is idle."""
+        with file_lock(self.root / ".ledger.lock"):
+            ld_snap = self.ledger()
+        candidates: list[tuple[str, dict[str, Any]]] = [
+            (tid, dict(d))
+            for tid, d in ld_snap["dispatches"].items()
+            if isinstance(d, dict)
+            and d.get("status") == "timed_out"
+            and d.get("replyMode") != "outbox"
+            and (d.get("pendingPartialCapture") is True or d.get("lateMonitorUntilMono") is not None)
+        ]
+        if not candidates:
+            self._late_probe_mono.clear()
+            self._late_seen_busy.clear()
+            return
+
+        now_mono = time.monotonic()
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        grace_s = float(cfg.get("late_capture_grace_seconds", 600))
+        active_candidates: list[tuple[str, dict[str, Any], bool]] = []
+        expired_tids: list[str] = []
+
+        for tid, d_rec in candidates:
+            need_partial = bool(d_rec.get("pendingPartialCapture"))
+            until = d_rec.get("lateMonitorUntilMono")
+            monitor_active = False
+            if until is not None and grace_s > 0.0 and (d_rec.get("adapter") or "t3") == "local":
+                # Handle daemon restarts where monotonic epoch changed by falling back to timedOutAt wall clock.
+                if isinstance(until, (int, float)) and until >= now_mono and (until - now_mono) <= max(grace_s + 60.0, 86400.0):
+                    monitor_active = True
+                else:
+                    to_dt = parse_iso_utc(d_rec.get("timedOutAt") or d_rec.get("updatedAt"))
+                    if to_dt is not None and 0.0 <= (now_utc - to_dt).total_seconds() <= grace_s:
+                        monitor_active = True
+                        with self.ledger_tx(enforce_intake_cap=False) as ld:
+                            if tid in ld["dispatches"]:
+                                ld["dispatches"][tid]["lateMonitorUntilMono"] = now_mono + max(
+                                    0.0, grace_s - (now_utc - to_dt).total_seconds()
+                                )
+            if not monitor_active and until is not None:
+                expired_tids.append(tid)
+            if need_partial or monitor_active:
+                active_candidates.append((tid, d_rec, monitor_active))
+
+        if expired_tids:
+            with self.ledger_tx(enforce_intake_cap=False) as ld:
+                for tid in expired_tids:
+                    cur = ld["dispatches"].get(tid)
+                    if isinstance(cur, dict):
+                        cur.pop("lateMonitorUntilMono", None)
+                        if cur.get("pendingPartialCapture") and not cur.get("partialMessage"):
+                            # Keep pendingPartialCapture until idle poll runs at least once unless > 24h old
+                            to_dt = parse_iso_utc(cur.get("timedOutAt") or cur.get("updatedAt"))
+                            if to_dt is not None and (now_utc - to_dt).total_seconds() > 86400.0:
+                                cur.pop("pendingPartialCapture", None)
+            for tid in expired_tids:
+                self._late_probe_mono.pop(tid, None)
+                self._late_seen_busy.discard(tid)
+
+        if not active_candidates:
+            return
+        if not probes.get("axTrusted") or not probes.get("geminiRunning") or probes.get("screenLocked"):
+            return
+        if probes.get("geminiResponsive") is False:
+            return
+        drv = self.ax()
+        pid = probes.get("geminiPid")
+        if drv is None or not pid:
+            return
+
+        active_by_pair = self._active_in_flight_by_pair()
+        any_active_task = bool(active_by_pair)
+        frontmost = drv.is_frontmost(pid)
+        try:
+            conv_info = drv.list_conversations(pid)
+        except Exception:
+            return
+        badge_by_title = {
+            c["title"]: c.get("badge")
+            for c in conv_info.get("conversations", [])
+            if isinstance(c, dict) and isinstance(c.get("title"), str)
+        }
+        current_title = conv_info.get("currentTitle")
+        pairs_data = self.pairs()
+        probe_interval = max(5.0, float(cfg.get("in_progress_card_probe_seconds", 20.0)))
+        switched_this_scan = False
+
+        for tid, d_rec, monitor_active in active_candidates:
+            if self.stop:
+                break
+            pid_name = d_rec.get("pairId") or ""
+            gem_title = d_rec.get("geminiTitle")
+            if not gem_title:
+                continue
+            badge = badge_by_title.get(gem_title)
+            if badge == "in_progress":
+                self._late_seen_busy.add(tid)
+                continue
+
+            already_open = (current_title == gem_title)
+            just_finished = (tid in self._late_seen_busy)
+            need_partial = bool(d_rec.get("pendingPartialCapture"))
+            other_paired_busy = any(
+                p_id != pid_name and isinstance(p, dict) and badge_by_title.get(p.get("geminiTitle")) == "in_progress"
+                for p_id, p in pairs_data["pairs"].items()
+            )
+            if not already_open:
+                if frontmost or any_active_task or other_paired_busy or switched_this_scan:
+                    continue
+                last_p = self._late_probe_mono.get(tid, 0.0)
+                if not just_finished and not need_partial and (now_mono - last_p) < probe_interval:
+                    continue
+
+            cap = self._poll_task_reply(tid, d_rec, probes, cfg, allow_switch=(not already_open))
+            self._late_probe_mono[tid] = now_mono
+            if not cap["polled"]:
+                continue
+            if not already_open:
+                switched_this_scan = True
+                current_title = gem_title
+
+            if cap["busy"]:
+                self._late_seen_busy.add(tid)
+                if cap["text"] and len(cap["text"]) > len(d_rec.get("partialMessage") or ""):
+                    with self.ledger_tx(enforce_intake_cap=False) as ld:
+                        cur = ld["dispatches"].get(tid)
+                        if isinstance(cur, dict) and cur.get("status") == "timed_out":
+                            cur["partialMessage"] = cap["text"]
+                            cur.pop("pendingPartialCapture", None)
+                            cur["updatedAt"] = now_iso()
+                    self.log("partial_reply_captured_deferred", tid, partialBytes=len(cap["text"].encode("utf-8")))
+                continue
+
+            self._late_seen_busy.discard(tid)
+            if monitor_active and cap["has_sentinel"] and cap["text"] and (d_rec.get("adapter") or "t3") == "local":
+                ok_cont, pair = self._verify_pair_continuity(pid_name, d_rec, pairs_data)
+                if ok_cont and pair is not None:
+                    self._finalize_late_recovered_reply(
+                        tid, d_rec, pair, cap["text"], cfg, capture_channel="ax_capture_late_sentinel",
+                    )
+                    self._late_probe_mono.pop(tid, None)
+                    continue
+
+            updated_partial = bool(cap["text"] and len(cap["text"]) > len(d_rec.get("partialMessage") or ""))
+            if updated_partial or need_partial:
+                with self.ledger_tx(enforce_intake_cap=False) as ld:
+                    cur = ld["dispatches"].get(tid)
+                    if isinstance(cur, dict) and cur.get("status") == "timed_out":
+                        if updated_partial and cap["text"]:
+                            cur["partialMessage"] = cap["text"]
+                        cur.pop("pendingPartialCapture", None)
+                        cur["updatedAt"] = now_iso()
+                if updated_partial and cap["text"]:
+                    self.log("partial_reply_captured_deferred", tid, partialBytes=len(cap["text"].encode("utf-8")))
 
     def process_in_flight(self, cfg: dict[str, Any], probes: dict[str, Any]) -> None:
         self.reconcile_legacy_in_flight(cfg)
@@ -2699,16 +3014,93 @@ class Bridge:
                     if d_rec.get("status") == "needs_attention"
                     else "max_task_wait_exceeded"
                 )
-                partial = self._capture_partial_reply(tid, d_rec, probes, cfg)
+                pid_name = task.get("pairId") or d_rec.get("pairId") or ""
+                pair_obj = pairs_data["pairs"].get(pid_name)
+                reply_mode = task.get("replyMode") or d_rec.get("replyMode") or (pair_obj.get("replyMode", "auto") if isinstance(pair_obj, dict) else "auto")
+                adapter_name = d_rec.get("adapter") or (pair_adapter(pair_obj) if isinstance(pair_obj, dict) else "t3")
+
+                cap: dict[str, Any] = {"polled": False, "has_sentinel": False, "text": None, "busy": False, "stopped": False, "reason": None}
+                if reply_mode != "outbox":
+                    other_in_flight = any(t["taskId"] != tid for _, t in remaining)
+                    can_switch = False
+                    if (
+                        not other_in_flight
+                        and probes.get("axTrusted")
+                        and probes.get("geminiRunning")
+                        and not probes.get("screenLocked")
+                        and probes.get("geminiResponsive") is not False
+                    ):
+                        drv_chk = self.ax()
+                        pid_chk = probes.get("geminiPid")
+                        if drv_chk is not None and pid_chk and not drv_chk.is_frontmost(pid_chk):
+                            try:
+                                convs_chk = drv_chk.list_conversations(pid_chk).get("conversations", [])
+                                other_busy = any(
+                                    isinstance(c, dict)
+                                    and c.get("badge") == "in_progress"
+                                    and c.get("title") != d_rec.get("geminiTitle")
+                                    and any(
+                                        isinstance(p, dict) and p.get("geminiTitle") == c.get("title")
+                                        for p in pairs_data["pairs"].values()
+                                    )
+                                    for c in convs_chk
+                                )
+                                can_switch = not other_busy
+                            except Exception:
+                                can_switch = False
+                    cap = self._poll_task_reply(tid, d_rec, probes, cfg, allow_switch=can_switch)
+                    if cap["polled"] and cap["has_sentinel"] and cap["text"]:
+                        ok_cont, valid_pair = self._verify_pair_continuity(pid_name, d_rec, pairs_data)
+                        if ok_cont and valid_pair is not None:
+                            label = valid_pair.get("label") or pid_name
+                            if adapter_name == "local":
+                                msg = cap["text"]
+                            else:
+                                msg = f"[Bridge Reply: {label} -> T3] Task: {tid}\n{cap['text']}"
+                            msg = _clip_to_limits(msg, cfg["max_message_bytes"], cfg["max_message_lines"])
+                            receipt_payload: dict[str, Any] = {
+                                "taskId": tid,
+                                "pairId": pid_name,
+                                "captureChannel": "ax_capture_sentinel",
+                                "message": msg,
+                            }
+                            if d_rec.get("pairUid") is not None:
+                                receipt_payload["pairUid"] = d_rec["pairUid"]
+                            atomic_json(self.root / "outbox" / f"{tid}.json", receipt_payload)
+                            with self.ledger_tx() as ld:
+                                ld["dispatches"].setdefault(tid, {}).update(
+                                    status="captured_to_outbox", updatedAt=now_iso()
+                                )
+                            self.log("ax_captured", tid, "ax_capture_sentinel", pairId=pid_name)
+                            continue
+
+                partial = cap["text"]
                 if path is not None and path.exists() and not path.is_symlink():
                     self.move(path, "failed")
                 self.notify("Gemini Task Timeout", f"Task {tid} exceeded {wait_limit}s without completion.", cfg["notifications"])
+                late_grace = int(cfg.get("late_capture_grace_seconds", 600))
                 with self.ledger_tx() as ld:
-                    upd: dict[str, Any] = {"status": "timed_out", "updatedAt": now_iso(), "reason": reason}
+                    upd: dict[str, Any] = {
+                        "status": "timed_out",
+                        "updatedAt": now_iso(),
+                        "timedOutAt": now_iso(),
+                        "timedOutMono": now_mono,
+                        "reason": reason,
+                    }
                     if partial:
                         upd["partialMessage"] = partial
+                    if reply_mode != "outbox" and not cap["polled"]:
+                        upd["pendingPartialCapture"] = True
+                    if reply_mode != "outbox" and adapter_name == "local" and late_grace > 0:
+                        upd["lateMonitorUntilMono"] = now_mono + float(late_grace)
                     ld["dispatches"].setdefault(tid, {}).update(upd)
-                self.log("in_flight_timed_out", tid, reason, partialBytes=len(partial.encode("utf-8")) if partial else 0)
+                self.log(
+                    "in_flight_timed_out",
+                    tid,
+                    reason,
+                    partialBytes=len(partial.encode("utf-8")) if partial else 0,
+                    deferredPartial=(reply_mode != "outbox" and not cap["polled"]),
+                )
                 continue
             still_active.append((path, task))
 
@@ -2973,15 +3365,32 @@ class Bridge:
                     rec.update(status="failed", reason=reason, updatedAt=now_iso())
         self.log("inbox_task_rejected", tid, reason)
 
+    def _inbox_sort_key(self, path: Path, dispatches: dict[str, Any]) -> tuple[int, int, int, str]:
+        """Sort inbox tasks strictly in FIFO enqueue order (createdAt, monotonic enqueueSeq, mtime_ns, name)."""
+        tid = path.name[:-len(".task.json")] if path.name.endswith(".task.json") else ""
+        d_rec = dispatches.get(tid) if isinstance(dispatches, dict) else None
+        try:
+            mtime_ns = path.lstat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        created_dt = parse_iso_utc(d_rec.get("createdAt")) if isinstance(d_rec, dict) else None
+        created_ns = int(created_dt.timestamp() * 1_000_000_000) if created_dt is not None else mtime_ns
+        raw_seq = d_rec.get("enqueueSeq") if isinstance(d_rec, dict) else None
+        seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else (1 << 62)
+        return (created_ns, seq, mtime_ns, path.name)
+
     def process_inbox(self, cfg: dict[str, Any], probes: dict[str, Any]) -> None:
         if cfg["global_mode"] != "hybrid":
             return
         inbox_files = [
-            p for p in sorted((self.root / "inbox").glob("*.task.json"))
+            p for p in (self.root / "inbox").glob("*.task.json")
             if not p.name.startswith((".", "_")) and not p.is_symlink() and p.is_file()
         ]
         if not inbox_files:
             return
+        with file_lock(self.root / ".ledger.lock"):
+            dispatches_snap = dict(self.ledger().get("dispatches") or {})
+        inbox_files.sort(key=lambda p: self._inbox_sort_key(p, dispatches_snap))
 
         if not probes.get("axTrusted"):
             if not self._ax_missing_notified:
@@ -3296,6 +3705,7 @@ class Bridge:
         self.process_outbox(cfg)
         self.process_in_flight(cfg, probes)
         self.process_outbox(cfg)
+        self.process_timed_out_followups(cfg, probes)
         control_plane.process_control(self, cfg, probes, recover=recover)
         now_m = time.monotonic()
         if now_m - getattr(self, "_last_passive_quota_mono", 0.0) >= 15.0:
@@ -3610,6 +4020,8 @@ class Bridge:
                             if replay_tid is None:
                                 if tid in ld["tasks"] or tid in ld["dispatches"] or self._task_exists_in_queues(tid):
                                     raise BridgeError("duplicate_task_id")
+                                enqueue_seq = int(ld.get("nextEnqueueSeq") or 0) + 1
+                                ld["nextEnqueueSeq"] = enqueue_seq
                                 ld["dispatches"][tid] = {
                                     "status": "queued",
                                     "deliveryKind": "gemini_reply",
@@ -3622,6 +4034,7 @@ class Bridge:
                                     "requestSha256": req_sha256,
                                     "stagingFile": stage_path.name,
                                     "published": False,
+                                    "enqueueSeq": enqueue_seq,
                                     "createdAt": envelope["createdAt"],
                                     "updatedAt": now_iso(),
                                 }
@@ -4389,6 +4802,9 @@ def cmd_pair(bridge: Bridge, args: argparse.Namespace) -> int:
             raise BridgeError("invalid_pair_id")
         if not args.gemini_title or not args.gemini_title.strip():
             raise BridgeError("invalid_pair_gemini_title")
+        scope_arg = getattr(args, "scope", None)
+        if scope_arg is not None and (not isinstance(scope_arg, str) or not MCP_SCOPE_RE.fullmatch(scope_arg)):
+            raise BridgeError("invalid_mcp_scope")
         adapter, t3_thread, reply_to = _resolve_pair_adapter_args(
             getattr(args, "adapter", None),
             getattr(args, "t3_thread", None),
@@ -4405,6 +4821,15 @@ def cmd_pair(bridge: Bridge, args: argparse.Namespace) -> int:
             prev = pdata["pairs"].get(args.id)
             if prev is not None and not force and _has_active_tasks_for_pair(bridge, args.id):
                 raise BridgeError("pair_has_active_task")
+            if scope_arg is not None and not force:
+                import control_plane
+                enabled_in_scope = sum(
+                    1
+                    for pid, p in pdata["pairs"].items()
+                    if pid != args.id and isinstance(p, dict) and p.get("enabled", True) and p.get("ownerScope") == scope_arg
+                )
+                if enabled_in_scope >= control_plane.PAIR_LIMIT:
+                    raise BridgeError("pair_limit_reached")
 
             identity_changed = (
                 prev is None
@@ -4438,6 +4863,9 @@ def cmd_pair(bridge: Bridge, args: argparse.Namespace) -> int:
                 for field in ("ownerScope", "createdVia", "controlRequestId"):
                     if field in prev:
                         pdata["pairs"][args.id][field] = prev[field]
+            if scope_arg is not None:
+                pdata["pairs"][args.id]["ownerScope"] = scope_arg
+                pdata["pairs"][args.id].setdefault("createdVia", "cli")
         print(json.dumps({"ok": True, "pair": pdata["pairs"][args.id]}, ensure_ascii=False, indent=2))
         return 0
 
@@ -4523,6 +4951,9 @@ def cmd_task(bridge: Bridge, args: argparse.Namespace) -> int:
         out = bridge.read_task_payload(args.task_id)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
+    if args.task_cmd == "collect":
+        import control_plane
+        return control_plane.run_task_collect_cli(bridge, bridge.config(), args)
     raise BridgeError("unknown_task_subcommand")
 
 
@@ -4715,6 +5146,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--workspace")
     p_pa.add_argument("--route", choices=("gemini", "t3"), default="gemini")
     p_pa.add_argument("--reply-mode", choices=("auto", "outbox", "ax_capture"), default="auto")
+    p_pa.add_argument("--scope", help="Assign ownerScope (e.g. antigravity, codex, claude-code) for MCP visibility")
     p_pa.add_argument("--force", action="store_true")
 
     p_pi = pair_sub.add_parser("init", help="Create a new Gemini Task conversation and bind 1-to-1")
@@ -4727,6 +5159,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pi.add_argument("--workspace")
     p_pi.add_argument("--init-prompt")
     p_pi.add_argument("--reply-mode", choices=("auto", "outbox", "ax_capture"), default="auto")
+    p_pi.add_argument("--scope", help="Assign ownerScope (e.g. antigravity, codex, claude-code) for MCP visibility")
     p_pi.add_argument("--wait-sec", type=float, default=35.0)
 
     for p_control in (p_gc, p_pi):
@@ -4778,6 +5211,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr = task_sub.add_parser("read", help="Read archived Gemini reply payload for a completed task")
     p_tr.add_argument("task_id")
     p_tr.add_argument("--json", action="store_true")
+
+    p_tc = task_sub.add_parser("collect", help="Re-harvest a late or missed reply for a timed-out task from Gemini.app")
+    p_tc.add_argument("task_id")
+    p_tc.add_argument("--allow-partial", action="store_true", help="Return partial text if the DONE sentinel is not present yet")
+    p_tc.add_argument("--wait", type=float, default=60.0, help="Seconds to wait for the daemon control plane (default 60)")
+    p_tc.add_argument("--direct", action="store_true", help="Run AX directly from this process instead of the daemon")
+    p_tc.add_argument("--no-wait", action="store_true", help="Return immediately with requestId without waiting")
+    p_tc.add_argument("--json", action="store_true")
 
     p_img = sub.add_parser("image", help="Generate or edit images with Gemini chat mode (Create image)")
     img_sub = p_img.add_subparsers(dest="image_cmd", required=True)

@@ -44,7 +44,9 @@ class _ProcessSerialNumber(ctypes.Structure):
 
 CHROME_TEXTS = frozenset({
     "Gemini 是 AI，可能会出错。",
+    "Gemini 是一款 AI 工具，其回答未必正确无误。",
     "Gemini is AI and can make mistakes.",
+    "Gemini is an AI tool, and its responses may not always be accurate.",
     "问问 Gemini",
     "分配任务",
     "描述任务",
@@ -63,8 +65,18 @@ CHROME_TEXTS = frozenset({
     "Folders",
     "文件夹",
     "拷贝",
+    "复制回答",
+    "复制表格",
     "Copy",
     "Copy response",
+    "Copy table",
+    "重新生成",
+    "Regenerate",
+    "答得好",
+    "答得不好",
+    "更多操作",
+    "More options",
+    "More actions",
     "提交",
     "Submit",
     "Send",
@@ -550,6 +562,7 @@ class MacOSAXBridge:
         skip_outline: bool = True,
         max_depth: int | None = None,
         max_nodes: int | None = None,
+        on_exit: Callable[[int, str], None] | None = None,
     ) -> None:
         visited = 0
         depth_limit = self._MAX_DEPTH if max_depth is None else max_depth
@@ -565,19 +578,25 @@ class MacOSAXBridge:
             if skip_outline and role == "AXOutline":
                 return False
             if visitor(el, role):
+                if on_exit is not None:
+                    on_exit(el, role)
                 return True
-            ch_ref = self._copy_attr(el, "AXChildren")
-            if ch_ref:
-                try:
-                    if self.cf.CFGetTypeID(ch_ref) == arr_tid:
-                        n = int(self.cf.CFArrayGetCount(ch_ref))
-                        for idx in range(min(n, 200)):
-                            child = int(self.cf.CFArrayGetValueAtIndex(ch_ref, idx))
-                            if _rec(child, depth + 1):
-                                return True
-                finally:
-                    self.cf.CFRelease(ch_ref)
-            return False
+            try:
+                ch_ref = self._copy_attr(el, "AXChildren")
+                if ch_ref:
+                    try:
+                        if self.cf.CFGetTypeID(ch_ref) == arr_tid:
+                            n = int(self.cf.CFArrayGetCount(ch_ref))
+                            for idx in range(min(n, 200)):
+                                child = int(self.cf.CFArrayGetValueAtIndex(ch_ref, idx))
+                                if _rec(child, depth + 1):
+                                    return True
+                    finally:
+                        self.cf.CFRelease(ch_ref)
+                return False
+            finally:
+                if on_exit is not None:
+                    on_exit(el, role)
 
         _rec(root_el, 0)
 
@@ -2000,6 +2019,7 @@ class MacOSAXBridge:
             has_copy = False
             confirmation_card: str | None = None
             chunks: list[str] = []
+            active_group_descs: list[tuple[int, str]] = []
 
             def _visit(el: int, role: str) -> bool:
                 nonlocal busy, has_copy, confirmation_card
@@ -2025,7 +2045,7 @@ class MacOSAXBridge:
                 if role == "AXButton":
                     desc_l = desc.strip().lower()
                     title_l = title.strip().lower()
-                    if ident == "copy-button" or desc_l in ("拷贝", "copy", "copy response") or title_l in ("拷贝", "copy", "copy response"):
+                    if ident == "copy-button" or desc_l in ("拷贝", "复制回答", "copy", "copy response") or title_l in ("拷贝", "复制回答", "copy", "copy response"):
                         has_copy = True
                     elif ident == "copy-button-copy-button" or ident.startswith("tab_stop_rich_image_card_"):
                         # A reply that carries an image is exposed as one image-card button whose
@@ -2034,9 +2054,15 @@ class MacOSAXBridge:
                 elif role in ("AXHeading", "AXStaticText", "AXWebArea"):
                     extract_text = True
                 elif role == "AXGroup":
-                    val = self._get_str(el, "AXValue")
-                    if val and ("Generating your response" in val or "正在生成回答" in val):
+                    ax_val = self._get_str(el, "AXValue")
+                    if (ax_val and ("Generating your response" in ax_val or "正在生成回答" in ax_val)) or (
+                        desc and ("Generating your response" in desc or "正在生成回答" in desc)
+                    ):
                         busy = True
+                    if desc and self._get_str(el, "AXSubrole") != "AXHostingView":
+                        # Gemini 1.159+ renders rich Markdown/table replies as an AXGroup whose
+                        # AXDescription holds the full clean Markdown while child blocks are AXTextAreas.
+                        extract_text = True
 
                 if extract_text:
                     ax_val = self._get_str(el, "AXValue")
@@ -2055,12 +2081,19 @@ class MacOSAXBridge:
                     ):
                         if "Generating your response" in val_s or "正在生成回答" in val_s:
                             busy = True
-                        if not chunks or chunks[-1] != val_s:
-                            chunks.append(val_s)
+                        if not any(val_s in g_desc for _, g_desc in active_group_descs):
+                            if not chunks or chunks[-1] != val_s:
+                                chunks.append(val_s)
+                            if role == "AXGroup":
+                                active_group_descs.append((el, val_s))
                 return False
 
+            def _on_exit(el: int, _role: str) -> None:
+                if active_group_descs and active_group_descs[-1][0] == el:
+                    active_group_descs.pop()
+
             try:
-                self._walk(win, _visit, skip_outline=True)
+                self._walk(win, _visit, skip_outline=True, on_exit=_on_exit)
             finally:
                 self.cf.CFRelease(win)
 

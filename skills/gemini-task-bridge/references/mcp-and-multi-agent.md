@@ -41,6 +41,7 @@ All tool schemas declare snake_case parameter names; the server also accepts cam
 | `gemini_send` | Submit a task to a visible pair | `pair_id` *(required)*, `message` *(required)*, `wait` (default `false`), `timeout_seconds` (`1..300`), `return_on_attention`, `idempotency_key` | Non-blocking by default, returning durable `taskId`. Bounded wait returns `isError: false, completed: false` on chunk expiry or `needs_attention`. |
 | `gemini_wait` | Wait in bounded chunks for a scoped `taskId` | `task_id` *(required)*, `timeout_seconds` (`1..300`), `return_on_attention` | Re-entrant; respects per-request `notifications/cancelled` without disrupting the session or peer waits. |
 | `gemini_read` | Read verified reply payload and receipt for a completed scoped `taskId` | `task_id` *(required)* | Verifies `pairUid` continuity and SHA-256 payload integrity (`sent/payloads/<taskId>.json`, or `sent/<taskId>.json` for `t3` when allowed). |
+| `gemini_collect` | Re-harvest a late or missed reply for a timed-out scoped `taskId` via the daemon | `task_id` *(required)*, `allow_partial` (default `false`), `timeout_seconds` (`1..300`, default `60`) | Opens the task's chat when Gemini is idle, extracts the turn bounded by `START`/`DONE` markers, archives verified local replies so `gemini_read` works too, or returns `partialMessage` when `allow_partial: true`. |
 
 ---
 
