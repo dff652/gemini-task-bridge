@@ -72,9 +72,11 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
 
 ---
 
-## Key Features (v2.4.1)
+## Key Features (v2.4.2)
 
-- **Gemini 1.159+ Rich Markdown/Table Capture, Late Reply Recovery & Strict FIFO Queue (new in 2.4.1)**:
+- **Silent macOS Background Process (no Dock icon, new in 2.4.2)**:
+  - Sets `BackgroundOnly` process policy via `TransformProcessType` (with `NSApplicationActivationPolicyProhibited` fallback) before AX/Carbon calls, keeping the `Python.app` LaunchAgent completely hidden from the macOS Dock and `Cmd+Tab` switcher while preserving TCC Accessibility trust.
+- **Gemini 1.159+ Rich Markdown/Table Capture, Late Reply Recovery & Strict FIFO Queue (2.4.1+)**:
   - Reads rich Markdown/table replies exposed via `AXGroup.AXDescription` on `Gemini.app 1.159+` without duplicating child text or leaking updated footer chrome.
   - Strictly dispatches `inbox/` in FIFO enqueue order (`createdAt` + monotonic `enqueueSeq`) even for same-second submissions.
   - Captures off-screen partial replies once Gemini is idle, automatically recovers late `DONE` replies during `late_capture_grace_seconds` (default `600s`), and adds on-demand CLI `task collect <taskId>` / scoped MCP `gemini_collect` plus `--scope` for `pair add` and `pair init`.

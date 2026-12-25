@@ -72,9 +72,11 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
 
 ---
 
-## 核心特性（v2.4.1）
+## 核心特性（v2.4.2）
 
-- **Gemini 1.159+ 富文本/表格回复采集、超时补收与严格 FIFO 队列（2.4.1 新增）**：
+- **纯后台隐藏程序坞图标（`BackgroundOnly`，2.4.2 新增）**：
+  - 在发起 AX/Carbon 调用前通过 `TransformProcessType`（回退 `NSApplicationActivationPolicyProhibited`）将 `Python.app` 守护进程标记为 `BackgroundOnly`，彻底避免在 macOS 程序坞和 `Cmd+Tab` 中弹出 Python 小火箭图标，且不影响系统签名与辅助功能授权。
+- **Gemini 1.159+ 富文本/表格回复采集、超时补收与严格 FIFO 队列（2.4.1+）**：
   - 兼容 `Gemini.app 1.159+` 通过 `AXGroup.AXDescription` 暴露的 Markdown 表格/富文本回复，避免子节点重复拼接并过滤新版页脚免责声明与按钮文案。
   - 收件箱按 `(createdAt, enqueueSeq)` 严格先进先出派发，消除同一秒入队任务的随机后缀乱序。
   - 超时时支持离屏空闲补截、宽限期自动补收迟到完成标记（`late_capture_grace_seconds`，默认 600 秒），并新增 CLI `task collect <taskId>` / 受 scope 隔离的 MCP `gemini_collect` 以及 `pair add/init --scope`。

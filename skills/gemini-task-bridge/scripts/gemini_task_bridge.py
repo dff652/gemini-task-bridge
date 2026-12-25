@@ -38,7 +38,7 @@ if str(SCRIPT.parent) not in sys.path:
 import bridge_ax  # noqa: E402
 import error_catalog  # noqa: E402
 
-BRIDGE_VERSION = "2.4.1"
+BRIDGE_VERSION = "2.4.2"
 BRIDGE_CAPABILITIES = ("local_adapter", "task_reservations", "sent_payload_store", "daemon_control_plane", "chat_image", "usage_quota", "task_collect")
 
 LEDGER_HARD_MAX_BYTES = 32 * 1024 * 1024
@@ -3366,7 +3366,7 @@ class Bridge:
         self.log("inbox_task_rejected", tid, reason)
 
     def _inbox_sort_key(self, path: Path, dispatches: dict[str, Any]) -> tuple[int, int, int, str]:
-        """Sort inbox tasks strictly in FIFO enqueue order (createdAt, monotonic enqueueSeq, mtime_ns, name)."""
+        """Sort inbox tasks strictly in FIFO enqueue order (createdAt ms, mtime_ns, monotonic enqueueSeq, name)."""
         tid = path.name[:-len(".task.json")] if path.name.endswith(".task.json") else ""
         d_rec = dispatches.get(tid) if isinstance(dispatches, dict) else None
         try:
@@ -3374,10 +3374,14 @@ class Bridge:
         except OSError:
             mtime_ns = 0
         created_dt = parse_iso_utc(d_rec.get("createdAt")) if isinstance(d_rec, dict) else None
-        created_ns = int(created_dt.timestamp() * 1_000_000_000) if created_dt is not None else mtime_ns
+        if created_dt is not None:
+            # Exact integer milliseconds (avoid float64 precision loss and sub-ms skew vs mtime_ns)
+            created_ms = int(created_dt.timestamp()) * 1000 + (created_dt.microsecond // 1000)
+        else:
+            created_ms = mtime_ns // 1_000_000
         raw_seq = d_rec.get("enqueueSeq") if isinstance(d_rec, dict) else None
         seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else (1 << 62)
-        return (created_ns, seq, mtime_ns, path.name)
+        return (created_ms, mtime_ns, seq, path.name)
 
     def process_inbox(self, cfg: dict[str, Any], probes: dict[str, Any]) -> None:
         if cfg["global_mode"] != "hybrid":
@@ -3718,6 +3722,8 @@ class Bridge:
 
     def execute(self, continuous: bool) -> int:
         self.setup()
+        if self._ax_driver is None:
+            bridge_ax.ensure_background_process()
         try:
             with file_lock(self.root / ".process.lock", nonblocking=True) as fd:
                 os.ftruncate(fd, 0)

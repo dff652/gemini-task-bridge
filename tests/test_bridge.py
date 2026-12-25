@@ -3529,6 +3529,42 @@ class BridgePhase1Tests(unittest.TestCase):
                 self.bridge.config()
             self.assertEqual(str(cm.exception), "invalid_late_capture_grace")
 
+    def test_ensure_background_process_hides_dock_via_transform_and_appkit_fallback(self) -> None:
+        # 1. Primary path: ApplicationServices.TransformProcessType(&kCurrentProcess, 2) -> no AppKit needed
+        fake_ax = mock.Mock()
+        fake_ax.TransformProcessType.return_value = 0
+        with (
+            mock.patch.object(bridge_ax, "_background_process_configured", False),
+            mock.patch.object(bridge_ax.sys, "platform", "darwin"),
+            mock.patch.object(bridge_ax, "_load_frameworks", return_value=(None, fake_ax, None)),
+            mock.patch.object(bridge_ax, "_set_appkit_prohibited_policy", side_effect=AssertionError("should not fallback")),
+        ):
+            self.assertTrue(bridge_ax.ensure_background_process())
+            self.assertEqual(fake_ax.TransformProcessType.call_count, 1)
+            self.assertEqual(fake_ax.TransformProcessType.call_args.args[1], 2)
+            # Second call is a cached no-op
+            self.assertTrue(bridge_ax.ensure_background_process())
+            self.assertEqual(fake_ax.TransformProcessType.call_count, 1)
+
+        # 2. Fallback path: non-zero TransformProcessType falls back to NSApplication prohibited policy
+        fake_ax_fail = mock.Mock()
+        fake_ax_fail.TransformProcessType.return_value = -50
+        with (
+            mock.patch.object(bridge_ax, "_background_process_configured", False),
+            mock.patch.object(bridge_ax.sys, "platform", "darwin"),
+            mock.patch.object(bridge_ax, "_load_frameworks", return_value=(None, fake_ax_fail, None)),
+            mock.patch.object(bridge_ax, "_set_appkit_prohibited_policy", return_value=True) as fb_mock,
+        ):
+            self.assertTrue(bridge_ax.ensure_background_process())
+            fb_mock.assert_called_once()
+
+        # 3. Non-macOS is a safe no-op
+        with (
+            mock.patch.object(bridge_ax, "_background_process_configured", False),
+            mock.patch.object(bridge_ax.sys, "platform", "linux"),
+        ):
+            self.assertFalse(bridge_ax.ensure_background_process())
+
 
 if __name__ == "__main__":
     unittest.main()

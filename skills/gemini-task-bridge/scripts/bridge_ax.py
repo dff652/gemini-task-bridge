@@ -251,12 +251,76 @@ def _load_frameworks() -> tuple[Any, Any, Any]:
         ax.GetFrontProcess.restype = ctypes.c_int32
         ax.GetProcessPID.argtypes = [ctypes.POINTER(_ProcessSerialNumber), ctypes.POINTER(ctypes.c_int32)]
         ax.GetProcessPID.restype = ctypes.c_int32
+    if hasattr(ax, "TransformProcessType"):
+        ax.TransformProcessType.argtypes = [ctypes.POINTER(_ProcessSerialNumber), ctypes.c_uint32]
+        ax.TransformProcessType.restype = ctypes.c_int32
 
     if cg is not None and hasattr(cg, "CGSessionCopyCurrentDictionary"):
         cg.CGSessionCopyCurrentDictionary.argtypes = []
         cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
 
     return cf, ax, cg
+
+
+_K_CURRENT_PROCESS = 2
+_K_PROCESS_TRANSFORM_TO_BACKGROUND = 2
+_NS_APP_ACTIVATION_POLICY_PROHIBITED = 2
+_background_process_configured = False
+_background_process_lock = threading.Lock()
+
+
+def _set_appkit_prohibited_policy() -> bool:
+    """Fallback to NSApplicationActivationPolicyProhibited when TransformProcessType is unavailable."""
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg1 = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+        app_cls = objc.objc_getClass(b"NSApplication")
+        if not app_cls:
+            return False
+        app = msg0(app_cls, objc.sel_registerName(b"sharedApplication"))
+        if not app:
+            return False
+        return bool(msg1(app, objc.sel_registerName(b"setActivationPolicy:"), _NS_APP_ACTIVATION_POLICY_PROHIBITED))
+    except Exception:
+        return False
+
+
+def ensure_background_process() -> bool:
+    """Keep Python.app background processes out of the macOS Dock and Cmd+Tab switcher.
+
+    The LaunchAgent runs via Python.app for stable macOS TCC Accessibility attribution,
+    whose Info.plist lacks LSUIElement/LSBackgroundOnly. Calling Carbon/AX/AppKit APIs
+    otherwise registers the daemon as a Foreground app (showing a Python rocket icon in
+    the Dock). Marking it BackgroundOnly before GUI/AX calls keeps the Dock clean while
+    preserving full AX trust and window control.
+    """
+    global _background_process_configured
+    if sys.platform != "darwin":
+        return False
+    if _background_process_configured:
+        return True
+    with _background_process_lock:
+        if _background_process_configured:
+            return True
+        try:
+            _, ax, _ = _load_frameworks()
+            if hasattr(ax, "TransformProcessType"):
+                psn = _ProcessSerialNumber(0, _K_CURRENT_PROCESS)
+                if int(ax.TransformProcessType(ctypes.byref(psn), _K_PROCESS_TRANSFORM_TO_BACKGROUND)) == 0:
+                    _background_process_configured = True
+                    return True
+        except Exception:
+            pass
+        if _set_appkit_prohibited_policy():
+            _background_process_configured = True
+            return True
+        return False
 
 
 def is_ax_trusted() -> bool:
@@ -352,6 +416,7 @@ class MacOSAXBridge:
     def __init__(self) -> None:
         if sys.platform != "darwin":
             raise RuntimeError("macos_only")
+        ensure_background_process()
         self.cf, self.ax, self.cg = _load_frameworks()
         self._attrs = {
             name: self._cfstr(name)

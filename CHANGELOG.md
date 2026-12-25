@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.2
+
+- **Hide `Python.app` Dock icon on macOS (`BackgroundOnly`)**: Added `bridge_ax.ensure_background_process()` using `ApplicationServices.TransformProcessType(&kCurrentProcess, kProcessTransformToBackgroundApplication)` (with fallback to `NSApplicationActivationPolicyProhibited`) at daemon and AX bridge initialization, keeping the LaunchAgent completely out of the macOS Dock and `Cmd+Tab` switcher without touching Apple's `Python.app` bundle or TCC Accessibility trust.
+
 ## 2.4.1
 
 - **Fix Gemini.app 1.159+ rich Markdown/table reply capture**: Gemini 1.159+ renders Markdown-table/rich replies inside an `AXGroup` (`AXDescription` contains full clean Markdown, with child read-only `AXTextArea` blocks) instead of `AXStaticText`, and updated Chinese disclaimer/button chrome (`Gemini 是一款 AI 工具，其回答未必正确无误。`, `复制回答`, `复制表格`). `bridge_ax.poll_conversation()` now extracts `AXGroup.AXDescription` without duplicating child text or leaking footer chrome.
